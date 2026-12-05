@@ -131,7 +131,7 @@ WHERE id = %s AND org_id = %s AND deleted_at IS NULL
 """
 
 _DELETE_WEBHOOK = """
-UPDATE webhooks SET deleted_at = now()
+UPDATE webhooks SET deleted_at = now(), secret = ''  -- audit 24: a deleted webhook keeps no key
 WHERE id = %s AND org_id = %s AND deleted_at IS NULL
 RETURNING id
 """

@@ -24,7 +24,7 @@ from app.db import conninfo_for, create_pool
 from app.errors import EXCEPTION_HANDLERS, error_response
 from app.logging_setup import access_line, new_error_id, safe_method, safe_path
 from app.routes import api_routes
-from app.security import create_hash_limiter
+from app.security import create_dummy_hash, create_hash_limiter
 
 access_log = logging.getLogger("gatehouse.access")
 error_log = logging.getLogger("gatehouse.errors")
@@ -40,6 +40,7 @@ async def lifespan(app: Starlette) -> AsyncIterator[None]:
     await pool.open(wait=False)
     app.state.pool = pool
     app.state.hash_limiter = create_hash_limiter()
+    app.state.dummy_password_hash = await create_dummy_hash(app.state.hash_limiter)
     try:
         yield
     finally:

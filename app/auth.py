@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from dataclasses import dataclass, field
 from typing import Any
 
 from starlette.requests import Request
@@ -47,8 +48,16 @@ def _bearer_token(request: Request) -> str:
     return token
 
 
-async def authenticate(request: Request) -> dict[str, Any]:
-    """Return the caller's user row (id, email, name, created_at), or raise 401."""
+@dataclass(frozen=True)
+class Session:
+    """The authenticated caller and the digest of the session that authenticated them."""
+
+    user: dict[str, Any]
+    token_digest: bytes = field(repr=False)
+
+
+async def authenticate_session(request: Request) -> Session:
+    """Return the caller and their session digest, or raise 401."""
     digest = token_digest(_bearer_token(request))
     async with request.app.state.pool.connection() as conn:
         cur = await conn.execute(_SESSION_USER, (digest,))
@@ -56,4 +65,10 @@ async def authenticate(request: Request) -> dict[str, Any]:
     if row is None:
         raise unauthenticated()
     user_id, email, name, created_at = row
-    return {"id": user_id, "email": email, "name": name, "created_at": created_at}
+    user = {"id": user_id, "email": email, "name": name, "created_at": created_at}
+    return Session(user=user, token_digest=digest)
+
+
+async def authenticate(request: Request) -> dict[str, Any]:
+    """Return the caller's user row (id, email, name, created_at), or raise 401."""
+    return (await authenticate_session(request)).user

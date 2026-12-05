@@ -12,8 +12,8 @@ Both variables are required (no defaults). The Compose command must name a proje
 
 Every marker is a fresh random string planted where a secret or attacker-controlled text
 would go; the real ticket codes issued during the run are counted as markers too. After
-all cases have been sent, the `api` service's log (which also holds the migrator's
-output: the image runs `python -m app.migrate` before the server) and the `db` service's
+all cases have been sent, the `api` service's log (together with the one-shot
+`migrate` service's log, where the migrator runs since hardening A3) and the `db` service's
 log are read once, and the markers of each case are counted in each. One line per case
 is printed, with the HTTP status and the counts only: never a marker, a ticket code or
 any log content. Exit status: 0 all counts zero, 1 some marker was found, 2 setup failed.
@@ -245,12 +245,13 @@ def main() -> int:
         probe = Probe(host, port)
         run_cases(probe)
         logs = {}
-        for service in ("api", "db"):
+        for service in ("api", "migrate", "db"):
             result = subprocess.run([*compose, "logs", "--no-color", service],
                                     capture_output=True, text=True, timeout=120)
             if result.returncode != 0:
                 raise SetupFailed(f"could not read the {service} log")
             logs[service] = result.stdout + result.stderr
+        logs["api"] += logs.pop("migrate")  # since hardening A3 the migrator is its own one-shot service
     except SetupFailed as exc:
         print(f"setup failed: {exc}")
         return 2

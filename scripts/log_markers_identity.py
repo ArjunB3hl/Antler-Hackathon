@@ -19,8 +19,8 @@ Cases:
 
 Every marker is fresh and random; passwords are markers and tokens are the real ones the
 server issued at runtime, and both are counted as well. Counts are read from the `api`
-container log (the migrator runs inside the api container, see the Dockerfile CMD, so its
-output is part of that log) and the `db` container log. Only counts, statuses and fixed
+container log, the one-shot `migrate` service's container log (since hardening A3 the
+migrator runs there, not in the api container) and the `db` container log. Only counts, statuses and fixed
 labels are printed. Nothing is stopped or restarted. Exit 0: every count is 0 and every
 case reached the path it targets; 1: a count > 0 or a case missed its path; 2: refused.
 Standard library only.
@@ -305,7 +305,7 @@ def main() -> int:
         except Exception as exc:  # report the type only; messages may carry request data
             errors[name] = type(exc).__name__
     time.sleep(1.5)  # let every worker flush
-    api, db = stack.logs("api"), stack.logs("db")
+    api, db = stack.logs("api") + stack.logs("migrate"), stack.logs("db")
     failed = False
     for name, _ in CASES:
         needles = run.needles.get(name, [])

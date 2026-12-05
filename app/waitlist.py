@@ -57,11 +57,13 @@ SELECT t.price_cents, t.fee_cents, e.tax_rate_bps, t.seated, t.quantity - t.sold
 FROM ticket_types t JOIN events e ON e.id = t.event_id
 WHERE t.id = %s
 """
-# The freed seats that are still available, in seat-map order (FIFO: first seat, first waiter).
+# The freed seats that are still available, in seat-map order (FIFO: first seat, first waiter),
+# at most %s of them (min(units, remaining), the same bound as the unseated branch).
 _FREED_SEATS = """
 SELECT id FROM seats
 WHERE ticket_type_id = %s AND id = ANY(%s) AND status = 'available'
 ORDER BY seq
+LIMIT %s
 """
 _TAKE_FIRST = """
 DELETE FROM waitlist_entries
@@ -102,8 +104,9 @@ async def on_inventory_released(
 
     Unseated: `units` units, as before. Seated (Addendum B): `seat_ids` are the seats the caller
     has just freed; each one still available goes, in seat order, to the first waiter as an
-    order holding THAT seat. Every promotion is priced fresh (`app.pricing.quote_unit`: current
-    price, fee and tax rate, never a promo); a zero-total promotion is paid at once.
+    order holding THAT seat, at most min(units, remaining) seats (lowest seats first). Every
+    promotion is priced fresh (`app.pricing.quote_unit`: current price, fee and tax rate, never
+    a promo); a zero-total promotion is paid at once.
     """
     if units <= 0:
         return
@@ -118,7 +121,11 @@ async def on_inventory_released(
     if seated:
         if not seat_ids:
             return
-        cur = await conn.execute(_FREED_SEATS, (ticket_type_id, list(seat_ids)))
+        # Never more offers than released units or than the type's remaining capacity, even
+        # if a caller passes extra seat ids (defensive; every caller passes len == units).
+        cur = await conn.execute(
+            _FREED_SEATS, (ticket_type_id, list(seat_ids), max(0, min(units, remaining)))
+        )
         offers: list[str | None] = [r[0] for r in await cur.fetchall()]
     else:
         offers = [None] * min(units, remaining)

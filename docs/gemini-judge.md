@@ -1,6 +1,6 @@
-# Gemini Neo judge prompt
+# Gemini Neon judge prompt
 
-Paste the text below into a fresh Gemini Neo chat opened in the local `judge-rehearsal` directory beside Gatehouse.
+Paste the text below into a fresh Gemini Neon chat opened in the local `judge-rehearsal` directory beside Gatehouse.
 
 > Act as Gatehouse’s independent mock judge. Work in `judge-rehearsal`. Read the official `../Gatehouse/event/spec.md` and any published addenda. Derive expectations from those documents before seeing implementation, builder tests or other agents’ results. Give every case an ID, a spec section, a disposable fixture, an action, an expected HTTP result and an expected durable effect. Start with health and identity. Extend the cases to tenancy, orders, payments, refunds, check-in and the other published sections as builds arrive.
 >

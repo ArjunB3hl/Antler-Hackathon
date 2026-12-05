@@ -241,6 +241,83 @@ def test_imports_after_purchases_respect_remaining(local_api):
     assert do_import(ev, csv_bytes(rows(1))).json()["imported"] == 1
 
 
+# DOOR-IMPORT-EXPIRY: an import waits for and drains every overdue hold on the types it
+# needs (as create-order does), so overdue holds never cause a false sold_out.
+
+
+def _holds_in_db(db_sql, ev: Ev, count: int, *, overdue: bool, ids: list[str] | None = None) -> list[str]:
+    """`count` pending orders of one unit each on ev.tt, with `held` raised to match."""
+    ids = ids or [str(uuid.uuid4()) for _ in range(count)]
+    values = ", ".join(f"('{checked_id(i)}')" for i in ids)
+    when = "clock_timestamp() - interval '1 minute'" if overdue else "clock_timestamp() + interval '1 hour'"
+    uid, eid, tt = checked_id(ev.owner.id), checked_id(ev.event_id), checked_id(ev.tt["id"])
+    db_sql(
+        "BEGIN; "
+        f"INSERT INTO orders (id, user_id, event_id, status, total_cents, expires_at) "
+        f"SELECT v.id, '{uid}', '{eid}', 'pending', 100, {when} FROM (VALUES {values}) AS v(id); "
+        f"INSERT INTO order_items (order_id, ticket_type_id, quantity, unit_price_cents) "
+        f"SELECT v.id, '{tt}', 1, 100 FROM (VALUES {values}) AS v(id); "
+        f"UPDATE ticket_types SET held = held + {len(ids)} WHERE id = '{tt}'; "
+        "COMMIT;"
+    )
+    return ids
+
+
+def _order_statuses(db_sql, ids: list[str]) -> dict[str, int]:
+    in_list = ", ".join(f"'{checked_id(i)}'" for i in ids)
+    out = db_sql(f"SELECT status, count(*) FROM orders WHERE id IN ({in_list}) GROUP BY status")
+    return {s: int(n) for s, n in (line.split("|") for line in out.splitlines())}
+
+
+def test_db_assisted_import_drains_more_than_100_overdue_holds(local_api, db_sql):
+    ev = _ev(local_api, quantity=101, price=100)
+    ids = _holds_in_db(db_sql, ev, 101, overdue=True)
+    reply = do_import(ev, csv_bytes(rows(101)))
+    assert reply.status == 200, reply.status
+    assert reply.json() == {"imported": 101, "errors": []}
+    assert _order_statuses(db_sql, ids) == {"expired": 101}
+    assert len(all_items(local_api, ev)) == 101
+    tt = checked_id(ev.tt["id"])
+    assert db_sql(f"SELECT sold, held FROM ticket_types WHERE id = '{tt}'") == "101|0"
+
+
+def test_db_assisted_import_waits_for_an_overdue_hold_locked_by_another_transaction(local_api, db_sql):
+    import threading
+    import time
+
+    ev = _ev(local_api, quantity=1, price=100)
+    [order_id] = _holds_in_db(db_sql, ev, 1, overdue=True)
+    oid = checked_id(order_id)
+    holder = threading.Thread(target=db_sql, args=(
+        f"BEGIN; SELECT 1 FROM orders WHERE id = '{oid}' FOR NO KEY UPDATE; "
+        "SELECT pg_sleep(1.5); COMMIT;",
+    ))
+    holder.start()
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:  # wait until the other transaction holds the order row
+        if db_sql(
+            "SELECT count(*) FROM pg_stat_activity WHERE query LIKE '%pg_sleep(1.5)%' "
+            "AND state = 'active' AND pid <> pg_backend_pid()"
+        ) != "0":
+            break
+        time.sleep(0.05)
+    reply = do_import(ev, csv_bytes(rows(1)))
+    holder.join()
+    assert reply.status == 200, reply.status
+    assert reply.json() == {"imported": 1, "errors": []}
+    assert _order_statuses(db_sql, [order_id]) == {"expired": 1}
+
+
+def test_db_assisted_import_still_sold_out_behind_a_live_hold(local_api, db_sql):
+    ev = _ev(local_api, quantity=1, price=100)
+    ids = _holds_in_db(db_sql, ev, 1, overdue=False)
+    assert_error_body(*sb(do_import(ev, csv_bytes(rows(1)))), 409, "sold_out")
+    assert all_items(local_api, ev) == []
+    assert _order_statuses(db_sql, ids) == {"pending": 1}
+    tt = checked_id(ev.tt["id"])
+    assert db_sql(f"SELECT sold, held FROM ticket_types WHERE id = '{tt}'") == "0|1"
+
+
 def test_concurrent_imports_never_oversell(local_api):
     from concurrent.futures import ThreadPoolExecutor
 

@@ -99,11 +99,22 @@ ON CONFLICT (webhook_id, event_id) DO NOTHING
 """
 
 
-async def record_event(conn: Any, *, org_id: str, event_type: str, data: dict) -> None:
+async def record_event(
+    conn: Any,
+    *,
+    org_id: str,
+    event_type: str,
+    data: dict,
+    ticketing_event_id: str | None = None,
+) -> None:
     """Record one webhook event and its deliveries on `conn`, inside the caller's transaction.
 
-    Raises ValueError for an unknown `event_type` or a non-dict `data` (programming errors),
-    before any SQL runs.
+    `ticketing_event_id` is the id of the Gatehouse event the order, ticket or waitlist entry
+    belongs to (not the webhook notification's id). Addendum A uses it to choose lead-created
+    recipients; until that lands it is validated and otherwise unused.
+
+    Raises ValueError for an unknown `event_type`, a non-dict `data` or a non-string
+    `ticketing_event_id` (programming errors), before any SQL runs.
     """
     if event_type not in EVENT_TYPES:
         raise ValueError("unknown webhook event type")
@@ -111,6 +122,8 @@ async def record_event(conn: Any, *, org_id: str, event_type: str, data: dict) -
         raise ValueError("org_id must be a non-empty string")
     if not isinstance(data, dict):
         raise ValueError("data must be a dict")
+    if ticketing_event_id is not None and (not isinstance(ticketing_event_id, str) or not ticketing_event_id):
+        raise ValueError("ticketing_event_id must be a non-empty string or None")
 
     # Refuse to run outside an open transaction: in autocommit mode the event would not
     # be tied to the producer's change, and an idle non-autocommit connection would be

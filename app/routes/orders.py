@@ -107,6 +107,7 @@ class Basket:
         self.seats: dict[str, list[str]] = {}   # tt -> seat label keys, sorted
         self.duplicate_seat = False
         self.mixed = False
+        seen_by_type: dict[str, set[str]] = {}
         for line in body.items:
             tt = line.ticket_type_id
             if (line.quantity is None) == (line.seats is None):
@@ -115,17 +116,27 @@ class Basket:
             if line.quantity is not None:
                 self.quantities[tt] = self.quantities.get(tt, 0) + line.quantity
             else:
+                # The list keeps every key (fingerprint, duplicate handling); the set beside it
+                # makes the membership test O(1), so a line of 100,000 labels stays linear.
                 keys = self.seats.setdefault(tt, [])
+                seen = seen_by_type.setdefault(tt, set())
                 for label in line.seats:
                     key = label_key(label)
-                    if key in keys:
+                    if key in seen:
                         self.duplicate_seat = True
+                    seen.add(key)
                     keys.append(key)
         for keys in self.seats.values():
             keys.sort()
         if set(self.quantities) & set(self.seats):
             self.mixed = True
         self.promo_code = body.promo_code.upper() if body.promo_code is not None else None
+        # Only a well-formed code may ever be bound as a query parameter (a NUL is refused by
+        # PostgreSQL: 500). Anything else is simply not a code: 400 invalid_promo_code.
+        self.lookup_code = (
+            self.promo_code
+            if self.promo_code is not None and PROMO_CODE.fullmatch(self.promo_code) else None
+        )
         fingerprint: dict = {"event_id": event_id}
         if self.seats:
             items = [(tt, qty) for tt, qty in self.quantities.items()]
@@ -255,8 +266,8 @@ async def _place(
         # c. The promo row (before the ticket types: lock order), then the ticket types,
         #    ascending id, one statement.
         promo = None
-        if basket.promo_code is not None and PROMO_CODE.fullmatch(basket.promo_code):
-            cur = await conn.execute(_LOCK_PROMO, (event_id, basket.promo_code))
+        if basket.lookup_code is not None:
+            cur = await conn.execute(_LOCK_PROMO, (event_id, basket.lookup_code))
             promo = await cur.fetchone()
         ids = basket.type_ids()
         cur = await conn.execute(_LOCK_TICKET_TYPES, (event_id, ids))
@@ -454,7 +465,7 @@ async def create_order(request: Request) -> Response:
     #    causes a false sold_out or seat_unavailable (however many other overdue orders the
     #    event has). It also gives back the promo uses of those expired orders, and expires
     #    the overdue orders that redeemed the requested promo code on any other type.
-    await expire_overdue_holds(pool, event_id, basket.type_ids(), promo_code=basket.promo_code)
+    await expire_overdue_holds(pool, event_id, basket.type_ids(), promo_code=basket.lookup_code)
 
     return await with_deadlock_retry(
         pool, lambda conn: _place(conn, user, key, event_id, basket, hold_seconds),

@@ -26,6 +26,20 @@ Links: [build spec](event/spec.md) · [Addendum A](event/addendum-a-teams.md) ·
 
 I worked with Claude Fable 5.2 in T3 Code. Each writer had a separate chat. Fable split up the work and helped the writers agree on details their features shared. When the spec could mean two things, I chose the behavior. For example, I chose to send the same refund and order details whether someone requested a refund or cancelled the whole event. [Decision register](DECISIONS.md)
 
+```mermaid
+flowchart TD
+    arjun["Arjun decides ambiguous rules"] --> fable["Fable in T3 Code"]
+    fable -->|Assigns features and fixes| writers["Five Opus writers in separate worktrees"]
+    writers -->|Commits and focused checks| fable
+    fable -->|Groups compatible commits| integrator["Opus integrator"]
+    integrator -->|Builds and runs the suite| candidate["Candidate commit"]
+    candidate -->|Public API| tester["Independent Opus tester"]
+    tester -->|Observed results| fable
+    candidate -->|SHA and review scope| relay["Arjun approves and Codex relays"]
+    relay --> neon["Gemini Neon High on Velocity"]
+    neon -->|Findings and retest results via Codex| fable
+```
+
 | Role | What it did during the hackathon |
 | --- | --- |
 | Claude Haiku and the independent Opus tester | Haiku delivered Compose boot and health in `34f984f`. Opus took over implementation. In a separate thread, the tester predicted the identity results from the spec before inspecting the build, then checked the running API. |
@@ -42,6 +56,22 @@ The repository contains the [shared agent instructions](AGENTS.md), [Claude writ
 ## How Gatehouse handles a booking
 
 A request to `http://localhost:8080/api` reaches one of four stateless Starlette workers. Each worker uses its own connection pool to the same PostgreSQL database. For organizer routes the server checks the caller’s organization, role, and team scope. For buyer routes it checks the caller’s relationship to the order or ticket. [Runtime contract](#runtime-contract) · [Route handlers](app/routes/) · [Team rules](event/addendum-a-teams.md)
+
+```mermaid
+flowchart TD
+    client["Buyer, organizer or door staff"] -->|HTTP on port 8080| routes
+    subgraph api["API container · four Starlette workers"]
+        routes["Route handlers and access checks"]
+        expiry["Hold expiry task"]
+        delivery["Webhook delivery task"]
+    end
+    migrate["One-shot migrator"] -->|Prepares schema and runtime role| db[("PostgreSQL")]
+    routes -->|Read or commit booking state| db
+    expiry -->|Release expired holds| db
+    db -->|Claim committed deliveries| delivery
+    delivery -->|Record outcome or schedule retry| db
+    delivery -->|Signed HTTP POST| receiver["Organization's webhook receiver"]
+```
 
 At checkout, PostgreSQL commits the order and its lines together with the inventory holds, any seat and promo reservations, the per-ticket price snapshot, and the successful idempotency result. If a requested seat is taken, the transaction leaves the rest of the basket available. A retry with the same buyer, key, and equivalent basket receives the original order. Payment uses the stored total. When a payment generates a webhook, Gatehouse records the notification in the payment transaction. A worker delivers it after commit and can retry if the receiver is unavailable. [Checkout design](docs/as-built/orders-addendum-b.md) · [Webhook delivery](docs/as-built/webhooks.md)
 

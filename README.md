@@ -184,7 +184,7 @@ The event harness defaults to `http://127.0.0.1:8080`. [HTTP helper guide](docs/
 
 ## Addenda and decisions
 
-The initial brief is recorded in [event/spec.md](event/spec.md). Add dated links here as the organizer releases amendments. Addenda so far: [Addendum A: Teams](event/addendum-a-teams.md) (December 5, 2026). Use [DECISIONS.md](DECISIONS.md) for judgments about unspecified behavior. [HARNESS.md](HARNESS.md) contains the two kickoff prompts.
+The initial brief is recorded in [event/spec.md](event/spec.md). Add dated links here as the organizer releases amendments. Addenda so far: [Addendum A: Teams](event/addendum-a-teams.md) (December 5, 2026); [Addendum B: Promo codes, transfers, seats and fees](event/addendum-b-promo-transfers-seats-fees.md) (December 5, 2026). Use [DECISIONS.md](DECISIONS.md) for judgments about unspecified behavior. [HARNESS.md](HARNESS.md) contains the two kickoff prompts.
 
 ## Known limitations and submission
 

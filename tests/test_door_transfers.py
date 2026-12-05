@@ -326,7 +326,8 @@ def test_void_and_checked_in_tickets_cannot_be_transferred(api):
     assert refund(api, ev, voided).status == 201
     reply = transfer(api, buyer, voided.id, new_email())
     assert reply.status == 409 and error_code(reply) == "ticket_void"
-    assert scan(api, ev, checked.code).status == 200
+    status = scan(api, ev, checked.code).status
+    assert status == 200
     reply = transfer(api, buyer, checked.id, new_email())
     assert reply.status == 409 and error_code(reply) == "ticket_checked_in"
 

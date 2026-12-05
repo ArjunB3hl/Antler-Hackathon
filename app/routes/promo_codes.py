@@ -166,10 +166,12 @@ def _dedupe(ids: list[str] | None) -> list[str]:
     """Collapse duplicates, keeping first-seen order; a value that cannot be an id is a 400
     (it can never name a ticket type of this event)."""
     out: list[str] = []
+    seen: set[str] = set()  # membership in O(1): a 1 MiB body must not cost quadratic time
     for value in ids or []:
         if not is_well_formed_id(value):
             raise _invalid("Invalid request body: ticket_type_ids must list ticket types of this event")
-        if value not in out:
+        if value not in seen:
+            seen.add(value)
             out.append(value)
     return out
 

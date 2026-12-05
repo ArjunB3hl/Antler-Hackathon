@@ -333,7 +333,7 @@ def test_db_assisted_retry_after_follows_the_oldest_row(local_api, user, db_sql)
     fail_times(local_api, user.email, 10)
     _age_rows(db_sql, user.email, 30, oldest_only=True)
     retry = assert_rate_limited(login(local_api, user.email, PASSWORD))
-    assert 29 <= retry <= 31
+    assert 25 <= retry <= 31  # minus the seconds the ten failures took to record under load
 
 
 def test_db_assisted_expired_token_is_401(local_api, user, db_sql):

@@ -78,6 +78,37 @@ with the same token is 401, and the user's other sessions stay valid.
 Lists the caller's orgs, oldest org first, each with the caller's `role`, through one indexed
 join. Scope: `me-orgs:{user_id}`.
 
+## Events (piece 2: `app/routes/events.py`, migration `0010`)
+
+- `GET /api/orgs/{orgId}/events` (member): every status, oldest first, paginated with scope
+  `org-events:{org_id}`; one query on `events_org_seq_idx`.
+- `GET /api/orgs/{orgId}/events/{eventId}` (member): `200 {event, ticket_types}` in any
+  status. The membership check and both reads share one REPEATABLE READ snapshot.
+- `PATCH /api/orgs/{orgId}/events/{eventId}` (owner, staff): only the fields sent
+  (`model_fields_set`), and an explicit `null` is a 400. Inside the event-row lock (`FOR NO KEY
+  UPDATE`), the time-zone rules run on the RESULTING combination of timezone and local times.
+  A PATCH of only `timezone` re-resolves the stored local times: a gap gives 400
+  `invalid_local_time`, a fold takes the earlier occurrence, and an end not after the start
+  gives 400 `validation_error`. Then a cancelled event gives 409 `event_cancelled`, so 400s come
+  before the 409 as the spec orders. An empty object answers 200 with the event unchanged (409
+  on a cancelled event).
+- `PATCH /api/orgs/{orgId}/events/{eventId}/ticket-types/{ttId}` (owner, staff): only the
+  fields sent, and `null` clears `sales_start` / `sales_end` (any other `null` is 400). It runs
+  inside the event-row lock, then takes the ticket-type row lock `FOR NO KEY UPDATE`. Checks, in
+  order: sales window on the resulting combination (400), cancelled (409 `event_cancelled`),
+  then `quantity < sold + held` (409 `quantity_below_sold`). A ticket type of another event, or
+  an unknown one, is a 404.
+- `GET /api/events` (no auth): published events only, oldest first. `?org={slug}` limits the
+  list to one org, and an unknown slug (or a value that cannot be a slug) gives `200 {"items":
+  [], "next_cursor": null}`. A repeated `org` is 400. Either way it is one indexed query with
+  no per-row queries; the org filter uses `events_org_published_seq_idx` (migration `0010`).
+  Scopes: `public-events` and `public-events:org:{slug}`. With 100 published events and 50
+  concurrent clients, p95 was 126 ms (org filter) and 144 ms (unfiltered) on a shared,
+  heavily loaded machine.
+- `_LOCK_EVENT` now uses `FOR NO KEY UPDATE`, the same one-word change the orders writer makes.
+  The event column list and the `cover_url` line of `event_json` are untouched (they belong to
+  the door writer).
+
 ## How to test
 
 ```

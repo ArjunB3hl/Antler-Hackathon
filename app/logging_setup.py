@@ -6,11 +6,18 @@ Every record leaves as exactly one line:
   stack as file:line:function frames, and a short random error id; never their
   message, arguments, source lines or locals;
 - a redaction pass masks `Bearer <...>` and `password=`/`password:` style values
-  (including libpq connection-string fragments), in case a message ever holds one.
+  (including libpq connection-string fragments), in case a message ever holds one;
+- records from the database driver (`psycopg`, `psycopg.pool`, and their children)
+  are replaced by a fixed message per situation plus the exception TYPE only, so
+  connection strings, host and user names and server messages never appear.
+
+Requests are identified in logs by their route TEMPLATE (app.route_labels), never by
+the path as sent: no raw path, path-parameter value or query string is logged.
 
 uvicorn is started with LOGGING_CONFIG (see app/serve.py) and its own access log
-is off; app.main writes one access line per request with `access_line`.
-Nothing else in the code base configures logging.
+is off; app.main writes one access line per request with `access_line`. The
+migrator (app.migrate) applies the same configuration. Nothing else in the code
+base configures logging.
 """
 
 from __future__ import annotations
@@ -22,7 +29,7 @@ import time
 import traceback
 from types import TracebackType
 
-MAX_LOGGED_PATH = 200
+MAX_LOGGED_LABEL = 200
 MAX_FRAMES = 30
 ALLOWED_METHODS = frozenset({"GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"})
 
@@ -43,7 +50,7 @@ def escape_text(text: str, *, ascii_only: bool = False, backslash: bool = True) 
     """Escape control characters, and backslashes unless told not to.
 
     With ascii_only, every non-ASCII character is escaped too. The formatter
-    passes backslash=False because the values it receives (such as safe_path
+    passes backslash=False because the values it receives (such as safe_label
     output) may already be escaped; control characters are what forge lines.
     """
     out: list[str] = []
@@ -69,18 +76,21 @@ def safe_method(method: str) -> str:
     return method if method in ALLOWED_METHODS else "OTHER"
 
 
-def safe_path(path: str) -> str:
-    """A request path fit for one log line: escaped to printable ASCII and truncated."""
-    escaped = escape_text(path, ascii_only=True)
-    if len(escaped) > MAX_LOGGED_PATH:
-        escaped = escaped[:MAX_LOGGED_PATH] + "..."
+def safe_label(label: str) -> str:
+    """A route label fit for one log line: escaped to printable ASCII and truncated.
+
+    Labels are route templates from the code or `<unmatched>`; this is defense in depth.
+    """
+    escaped = escape_text(label, ascii_only=True)
+    if len(escaped) > MAX_LOGGED_LABEL:
+        escaped = escaped[:MAX_LOGGED_LABEL] + "..."
     return escaped
 
 
-def access_line(method: str, path: str, status: int | None, duration_ms: float) -> str:
-    """Method (allow-listed), path without query string, status, duration. Nothing else."""
+def access_line(method: str, route: str, status: int | None, duration_ms: float) -> str:
+    """Method (allow-listed), route template or `<unmatched>`, status, duration. Nothing else."""
     shown_status = str(status) if status is not None else "-"
-    return f"{safe_method(method)} {safe_path(path)} {shown_status} {duration_ms:.1f}ms"
+    return f"{safe_method(method)} {safe_label(route)} {shown_status} {duration_ms:.1f}ms"
 
 
 def _short_file(filename: str) -> str:
@@ -109,6 +119,62 @@ def describe_exception(
     )
     caused_by = f" caused_by={','.join(chain)}" if chain else ""
     return f"error_id={error_id} exception={name}{caused_by} frames=[{rendered}]"
+
+
+# Situations the database driver logs, matched on the record's message TEMPLATE (never
+# on interpolated text). First match wins; anything else gets a generic label.
+_DRIVER_SITUATIONS = (
+    ("error connecting", "connection attempt failed"),
+    ("reconnection", "reconnection attempt failed"),
+    ("failed check", "connection failed its check"),
+    ("error resetting", "resetting a connection failed"),
+    ("rolling back", "rolling back a returned connection"),
+    ("closing returned", "closing a returned connection"),
+    ("discarding", "discarding a connection"),
+    ("couldn't stop", "a background worker did not stop in time"),
+    ("connect", "connection event"),
+)
+
+
+def _is_driver_logger(name: str) -> bool:
+    return name == "psycopg" or name.startswith("psycopg.")
+
+
+class DriverLogFilter(logging.Filter):
+    """Replace every psycopg / psycopg.pool record with a fixed message and the exception type.
+
+    `args`, `exc_info`, `exc_text` and `stack_info` are dropped, so nothing the driver
+    interpolates (connection objects, connection strings, host and user names, server
+    error text) can reach a handler. Attached to the root handler and to the driver's
+    loggers; applying it twice changes nothing.
+    """
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if not _is_driver_logger(record.name) or getattr(record, "gatehouse_sanitized", False):
+            return True
+        template = record.msg if isinstance(record.msg, str) else ""
+        lowered = template.lower()
+        situation = next(
+            (label for needle, label in _DRIVER_SITUATIONS if needle in lowered),
+            f"{record.levelname.lower()} event",
+        )
+        exc_type = None
+        if record.exc_info and record.exc_info[0] is not None:
+            exc_type = record.exc_info[0].__name__
+        else:
+            args = record.args if isinstance(record.args, tuple) else (record.args,)
+            for arg in args:
+                if isinstance(arg, BaseException):
+                    exc_type = type(arg).__name__
+                    break
+        source = "database pool" if record.name.startswith("psycopg.pool") else "database driver"
+        record.msg = f"{source}: {situation}" + (f" ({exc_type})" if exc_type else "")
+        record.args = None
+        record.exc_info = None
+        record.exc_text = None
+        record.stack_info = None
+        record.gatehouse_sanitized = True
+        return True
 
 
 class RedactFilter(logging.Filter):
@@ -150,14 +216,18 @@ class SafeFormatter(logging.Formatter):
 LOGGING_CONFIG: dict = {
     "version": 1,
     "disable_existing_loggers": False,
-    "filters": {"redact": {"()": "app.logging_setup.RedactFilter"}},
+    "filters": {
+        "driver": {"()": "app.logging_setup.DriverLogFilter"},
+        "redact": {"()": "app.logging_setup.RedactFilter"},
+    },
     "formatters": {"safe": {"()": "app.logging_setup.SafeFormatter"}},
     "handlers": {
         "stderr": {
             "class": "logging.StreamHandler",
             "stream": "ext://sys.stderr",
             "formatter": "safe",
-            "filters": ["redact"],
+            # Order matters: the driver filter replaces the record before redaction formats it.
+            "filters": ["driver", "redact"],
         }
     },
     "loggers": {
@@ -165,6 +235,9 @@ LOGGING_CONFIG: dict = {
         "uvicorn.error": {"level": "INFO"},
         # uvicorn's access line includes the query string; ours (gatehouse.access) does not.
         "uvicorn.access": {"handlers": [], "level": "CRITICAL", "propagate": False},
+        # The driver's own records: warnings and above only, each replaced by a fixed message.
+        "psycopg": {"level": "WARNING", "filters": ["driver"]},
+        "psycopg.pool": {"filters": ["driver"]},
     },
     "root": {"handlers": ["stderr"], "level": "INFO"},
 }

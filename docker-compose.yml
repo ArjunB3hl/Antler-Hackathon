@@ -26,7 +26,7 @@ services:
         chmod 0750 "$$dir"
         chown root:postgres "$$secret"
         chmod 0440 "$$secret"
-        exec docker-entrypoint.sh postgres
+        exec docker-entrypoint.sh postgres -c log_error_verbosity=terse -c log_min_error_statement=panic -c log_min_messages=log
     environment:
       POSTGRES_USER: gatehouse
       POSTGRES_DB: gatehouse

@@ -12,6 +12,7 @@ total 556. An ordinary refund returns 501 + 51 = 552 (the fee is kept); an event
 
 from __future__ import annotations
 
+import re
 import uuid
 from dataclasses import dataclass
 
@@ -19,7 +20,7 @@ import pytest
 
 from tests.http_harness import Request
 from tests.refunds_waitlist_support import (
-    GOOD_CARD, Shop, User, assert_error, assert_refunds_match_ledger, checked, ledger, new_shop,
+    GOOD_CARD, Shop, User, assert_refunds_match_ledger, checked, ledger, new_shop,
     psql, refund, register, require_app_base_url,
 )
 
@@ -120,7 +121,11 @@ def reference_purchase(api, v: Venue, seat: str = "A1", buyer: User | None = Non
     return buyer, data
 
 
+LABEL_RE = re.compile(r"[A-Za-z0-9-]{1,32}")  # seat labels and promo codes: safe to interpolate
+
+
 def seat_row(tt: str, label: str) -> tuple[str, str | None]:
+    assert LABEL_RE.fullmatch(label)
     out = psql(f"SELECT status, coalesce(order_id, '') FROM seats WHERE ticket_type_id = '{checked(tt)}' "
                f"AND label_key = lower('{label}')")
     status, order_id = out.split("|")
@@ -129,12 +134,21 @@ def seat_row(tt: str, label: str) -> tuple[str, str | None]:
 
 def redemptions(event_id: str, code: str = PROMO) -> tuple[int, int]:
     """(promo_codes.redemptions, number of promo_redemptions rows) for the event's code."""
+    assert LABEL_RE.fullmatch(code)
     out = psql(
         "SELECT p.redemptions, (SELECT count(*) FROM promo_redemptions r WHERE r.promo_code_id = p.id) "
         f"FROM promo_codes p WHERE p.event_id = '{checked(event_id)}' AND p.code = '{code}'"
     )
     a, b = out.split("|")
     return int(a), int(b)
+
+
+def refund_parts(org_id: str) -> tuple[int, int]:
+    """(fee part, tax part) summed over the org's refund ledger entries (contract R1.1)."""
+    out = psql("SELECT coalesce(sum(fee_cents), 0), coalesce(sum(tax_cents), 0) FROM ledger_entries "
+               f"WHERE org_id = '{checked(org_id)}' AND type = 'refund'")
+    fee, tax = out.split("|")
+    return int(fee), int(tax)
 
 
 def orders_of(user: User, event_id: str) -> list[tuple[str, str, int]]:
@@ -164,6 +178,7 @@ def test_refund_returns_price_paid_plus_tax_and_keeps_the_fee(local_api, venue):
     after = view(local_api, buyer, data["order"]["id"])["tickets"][0]
     assert (after["status"], after["refunded_cents"]) == ("void", REFUNDED)
     assert ledger(venue.shop.org_id) == (TOTAL, REFUNDED, 1)
+    assert refund_parts(venue.shop.org_id) == (0, 51)  # the fee is kept, the tax paid back
     assert assert_refunds_match_ledger(venue.shop.org_id) == REFUNDED
     # A refund never releases a redemption; the seat is free again (nobody waiting).
     assert redemptions(venue.shop.event_id) == (1, 1)
@@ -229,6 +244,7 @@ def test_event_cancel_returns_everything_paid_fees_included(local_api, venue):
     assert after["order"]["status"] == "refunded"
     assert (after["tickets"][0]["status"], after["tickets"][0]["refunded_cents"]) == ("void", CANCELLED)
     assert ledger(venue.shop.org_id) == (TOTAL, CANCELLED, 1)
+    assert refund_parts(venue.shop.org_id) == (4, 51)
     assert assert_refunds_match_ledger(venue.shop.org_id) == CANCELLED
     assert redemptions(venue.shop.event_id) == (1, 1)  # a paid redemption stays used
 
@@ -249,6 +265,7 @@ def test_event_cancel_leaves_an_earlier_refund_alone_and_frees_seats_and_pending
     second = view(local_api, _buyer2, data2["order"]["id"])["tickets"][0]
     assert (second["status"], second["refunded_cents"]) == ("void", CANCELLED)
     assert ledger(venue.shop.org_id) == (2 * TOTAL, REFUNDED + CANCELLED, 2)
+    assert refund_parts(venue.shop.org_id) == (4, 51 + 51)
     assert assert_refunds_match_ledger(venue.shop.org_id) == REFUNDED + CANCELLED
     # The pending order's redemption is released; the two paid ones stay used.
     assert orders_of(third, venue.shop.event_id)[0][1] == "cancelled"
@@ -290,19 +307,34 @@ def test_refunded_seat_goes_to_the_first_waiter_at_a_fresh_price(local_api, venu
     assert assert_refunds_match_ledger(venue.shop.org_id) == REFUNDED
 
 
-def test_two_refunded_seats_go_in_seat_order_to_waiters_in_line_order(local_api, venue):
-    bought = _sell_out(local_api, venue)
-    first, second = register(local_api), register(local_api)
-    assert join(local_api, first, venue).status == 201
-    assert join(local_api, second, venue).status == 201
-    # Refund A3 then A1 in one request? They are different orders: refund A3 first.
-    for idx in (2, 0):
-        _b, data = bought[idx]
-        assert refund(local_api, venue.shop, data["order"]["id"], [data["tickets"][0]["id"]]).status == 201
+def test_seats_freed_in_one_refund_go_in_seat_order_to_waiters_in_line_order(local_api, venue):
+    buyer = register(local_api)
+    reply = order(local_api, buyer, venue.shop.event_id, venue.tt, seats=["A3", "A1"])
+    assert reply.status == 201
+    data = pay(local_api, buyer, reply.json()["order"]["id"])
+    reference_purchase(local_api, venue, "A2")
+    first, second, third = register(local_api), register(local_api), register(local_api)
+    for user in (first, second, third):
+        assert join(local_api, user, venue).status == 201
+    reply = refund(local_api, venue.shop, data["order"]["id"], [t["id"] for t in data["tickets"]])
+    assert reply.status == 201
+    assert reply.json()["refund"]["amount_cents"] == 2 * (1001 + 101)  # no promo here: 1,001 + tax
     (o1,) = orders_of(first, venue.shop.event_id)
     (o2,) = orders_of(second, venue.shop.event_id)
-    assert seat_row(venue.tt, "A3") == ("held", o1[0])  # A3 was freed first
-    assert seat_row(venue.tt, "A1") == ("held", o2[0])
+    assert seat_row(venue.tt, "A1") == ("held", o1[0])  # seat-map order, not request order
+    assert seat_row(venue.tt, "A3") == ("held", o2[0])
+    assert orders_of(third, venue.shop.event_id) == []
+    assert psql(f"SELECT sold, held FROM ticket_types WHERE id = '{checked(venue.tt)}'") == "1|2"
+    assert assert_refunds_match_ledger(venue.shop.org_id) == 2 * (1001 + 101)
+
+
+def test_refunded_seat_with_nobody_waiting_is_available_again(local_api, venue):
+    _buyer, data = reference_purchase(local_api, venue)
+    assert refund(local_api, venue.shop, data["order"]["id"], [data["tickets"][0]["id"]]).status == 201
+    assert seat_row(venue.tt, "A1") == ("available", None)
+    other = register(local_api)
+    reply = order(local_api, other, venue.shop.event_id, venue.tt, seats=["a1"])
+    assert reply.status == 201  # back on public sale
 
 
 def test_expired_seat_goes_to_the_first_waiter_and_its_promo_is_released(local_api, venue):
@@ -366,3 +398,15 @@ def test_no_promotion_on_a_cancelled_event_and_the_waitlist_is_cleared(local_api
     assert orders_of(waiter, venue.shop.event_id) == []
     assert int(psql(f"SELECT count(*) FROM waitlist_entries WHERE ticket_type_id = '{checked(venue.tt)}'")) == 0
     assert assert_refunds_match_ledger(venue.shop.org_id) == 3 * CANCELLED
+
+
+def test_db_assisted_refunded_cents_equal_refund_entries_across_the_whole_database(local_api):
+    """Item 4: the invariant over EVERY org, legacy (pre-B, backfilled by 0019) data included."""
+    out = psql(
+        "SELECT count(*) FROM (SELECT e.org_id, sum(t.refunded_cents) AS t FROM tickets t "
+        "JOIN events e ON e.id = t.event_id WHERE t.status = 'void' GROUP BY e.org_id) a "
+        "FULL JOIN (SELECT org_id, sum(amount_cents) AS l FROM ledger_entries WHERE type = 'refund' "
+        "GROUP BY org_id) b ON a.org_id = b.org_id "
+        "WHERE coalesce(a.t, 0) <> coalesce(b.l, 0)"
+    )
+    assert int(out) == 0, f"{out} orgs where refunded_cents and refund entries differ"

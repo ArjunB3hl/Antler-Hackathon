@@ -87,14 +87,16 @@ REFUND_OWED = "price_paid_cents + tax_cents"
 _VOID = f"""
 UPDATE tickets SET status = 'void', refunded_cents = {REFUND_OWED}
 WHERE id = ANY(%s) AND order_id = %s AND status = 'valid'
-RETURNING ticket_type_id, refunded_cents, seat_id
+RETURNING ticket_type_id, refunded_cents, seat_id, tax_cents
 """
 _UNSELL = "UPDATE ticket_types SET sold = sold - %s WHERE id = %s"
 _LEFT_IN_ORDER = "SELECT count(*) FROM tickets WHERE order_id = %s AND status <> 'void'"
 _SET_ORDER_STATUS = f"UPDATE orders SET status = %s WHERE id = %s RETURNING {ORDER_COLUMNS}"
+# Contract R1.1: the entry carries the fee and tax parts paid back (an ordinary refund keeps
+# the fee: fee part 0, tax part = the voided tickets' tax_cents).
 _INSERT_LEDGER = (
-    "INSERT INTO ledger_entries (id, org_id, order_id, type, amount_cents) "
-    "VALUES (%s, %s, %s, 'refund', %s)"
+    "INSERT INTO ledger_entries (id, org_id, order_id, type, amount_cents, fee_cents, tax_cents) "
+    "VALUES (%s, %s, %s, 'refund', %s, 0, %s)"
 )
 _INSERT_REFUND = f"""
 INSERT INTO refunds (id, org_id, order_id, amount_cents, ticket_ids)
@@ -188,10 +190,11 @@ async def refund_tickets(
     if len(voided) != len(ticket_ids):
         # Impossible under the ticket row locks; never write a partial refund.
         raise RuntimeError("refund void count mismatch")
-    amount = sum(owed for _tt, owed, _seat in voided)
-    per_type = Counter(tt for tt, _owed, _seat in voided)
+    amount = sum(owed for _tt, owed, _seat, _tax in voided)
+    tax_back = sum(tax for _tt, _owed, _seat, tax in voided)
+    per_type = Counter(tt for tt, _owed, _seat, _tax in voided)
     seats_of: dict[str, list[str]] = defaultdict(list)
-    for tt, _owed, seat_id in voided:
+    for tt, _owed, seat_id, _tax in voided:
         if seat_id is not None:
             seats_of[tt].append(seat_id)
     for tt in sorted(per_type):
@@ -208,7 +211,7 @@ async def refund_tickets(
     cur = await conn.execute(_SET_ORDER_STATUS, (new_status, order_id))
     order_row = await cur.fetchone()
 
-    await conn.execute(_INSERT_LEDGER, (str(uuid.uuid4()), org_id, order_id, amount))
+    await conn.execute(_INSERT_LEDGER, (str(uuid.uuid4()), org_id, order_id, amount, tax_back))
     cur = await conn.execute(
         _INSERT_REFUND, (str(uuid.uuid4()), org_id, order_id, amount, ticket_ids)
     )

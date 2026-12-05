@@ -74,19 +74,34 @@ def parse_import(data: bytes) -> ParsedImport:
     payload_too_large for more than MAX_IMPORT_ROWS data rows.
     """
     text = _decode(data)
+    # One lazy pass. Blank lines are skipped as they are read, and at most MAX_IMPORT_ROWS + 1
+    # data rows are kept (none once the header is wrong), so a file of empty lines or of too
+    # many rows never becomes a list of rows. The checks below run in the same order as
+    # before on the same facts: unreadable CSV, no header, wrong header, too many rows.
+    header_cells: list[str] | None = None
+    header_ok = False
+    data_lines: list[list[str]] = []
+    data_count = 0
     try:
-        lines = [row for row in csv.reader(io.StringIO(text, newline=""))]
+        for row in csv.reader(io.StringIO(text, newline="")):
+            if not any(cell.strip() for cell in row):
+                continue
+            if header_cells is None:
+                header_cells = row
+                header = [cell.strip().lower() for cell in row]
+                header_ok = len(header) == len(IMPORT_COLUMNS) and set(header) == set(IMPORT_COLUMNS)
+                continue
+            data_count += 1
+            if header_ok and data_count <= MAX_IMPORT_ROWS + 1:
+                data_lines.append(row)
     except csv.Error:
         raise _invalid("The file is not valid CSV") from None
 
-    lines = [row for row in lines if any(cell.strip() for cell in row)]
-    if not lines:
+    if header_cells is None:
         raise _invalid("The file has no header row")
-    header = [cell.strip().lower() for cell in lines[0]]
-    if len(header) != len(IMPORT_COLUMNS) or set(header) != set(IMPORT_COLUMNS):
+    if not header_ok:
         raise _invalid("The header row must be exactly: email, name, ticket_type")
-    data_lines = lines[1:]
-    if len(data_lines) > MAX_IMPORT_ROWS:
+    if data_count > MAX_IMPORT_ROWS:
         raise ApiError(
             413, "payload_too_large", f"The file has more than {MAX_IMPORT_ROWS:,} data rows"
         )

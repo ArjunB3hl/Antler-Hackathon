@@ -16,6 +16,7 @@ import time
 from tests.db_assist import db_sql, require_app_base_url  # noqa: F401  (db_sql is a fixture)
 from tests.http_harness import Request
 from tests.orders_assist import (  # noqa: F401  (shop is a fixture)
+    item,
     TICKET_KEYS, assert_error, expire_now, holds_reconcile, line, order, publish, published, register, shop,
 )
 
@@ -65,7 +66,7 @@ def new_order(api, shop, buyer, *lines) -> dict:
 def promoted_order(api, user, tt: str, price: int, status: str) -> dict:
     (o,) = my_orders(api, user)
     assert o["status"] == status and o["total_cents"] == price
-    assert o["items"] == [{"ticket_type_id": tt, "quantity": 1, "unit_price_cents": price}]
+    assert o["items"] == [item(tt, 1, price)]
     return o
 
 

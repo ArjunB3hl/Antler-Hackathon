@@ -6,12 +6,12 @@ Gatehouse is the backend API for a multi-tenant event ticketing platform. Organi
 
 ## Integration status
 
-This section describes the integrated tree and takes precedence over the older route lists in the introduction and in [Known limitations](#known-limitations-and-submission). It covers the base (boot, registration, `/api/me`, org create and read, event create, ticket types, publishing, the public event read) plus every merged change area. 16 of the spec's 44 routes are mounted.
+This section describes the integrated tree and takes precedence over the older route lists in the introduction and in [Known limitations](#known-limitations-and-submission). It covers the base (boot, registration, `/api/me`, org create and read, event create, ticket types, publishing, the public event read) plus every merged change area. 21 of the spec's 44 routes are mounted.
 
 | Area | Built | Not built yet | Details |
 | --- | --- | --- | --- |
 | Orders and payments | `POST /api/events/{eventId}/orders` (holds, idempotency, sales windows, zero-total orders) and `GET /api/orders/{orderId}`; migration `0005` | Pay, cancel, buyer and org order lists, `GET /api/me/tickets`, ledger read, background expiry sweep | [As built (slice 3, step A)](#as-built-slice-3-step-a) |
-| Identity and events | Signed-cursor pagination (`app/pagination.py`, migration `0006`); `POST /api/auth/login` with the login rate limit (migration `0003`); `POST /api/auth/logout`; `GET /api/orgs` | Member routes; org event list and detail; `PATCH` event and ticket type; public event list | [docs/as-built/identity-events.md](docs/as-built/identity-events.md) |
+| Identity and events | Signed-cursor pagination (`app/pagination.py`, migration `0006`); `POST /api/auth/login` with the login rate limit (migration `0003`); `POST /api/auth/logout`; `GET /api/orgs`; `GET /api/orgs/{orgId}/events`, `GET /api/orgs/{orgId}/events/{eventId}`, `PATCH /api/orgs/{orgId}/events/{eventId}`, `PATCH /api/orgs/{orgId}/events/{eventId}/ticket-types/{ttId}`, public `GET /api/events` (migration `0010`) | Member routes; bounded cleanup of expired login attempts and sessions (`OPS1`) | [docs/as-built/identity-events.md](docs/as-built/identity-events.md) |
 | Door | Event covers: `PUT /api/orgs/{orgId}/events/{eventId}/cover`, `GET /api/events/{eventId}/cover`, `cover_url` on event objects (migration `0007`) | Check-in, attendee list, CSV import and export | [docs/as-built/door.md](docs/as-built/door.md) |
 | Webhooks | Webhook tables and the in-transaction producer API `app.webhooks.events.record_event` (migration `0008`); no route yet | Webhook routes, delivery, signing, retries, attempt history; producers do not call `record_event` yet | No as-built document yet |
 | Refunds, waitlist, event cancel | Nothing merged yet | Refunds, waitlist routes, event cancellation and its cascade | — |

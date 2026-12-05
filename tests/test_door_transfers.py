@@ -279,8 +279,6 @@ def test_personal_lists_and_the_buyers_order_view_follow_the_holder(api):
     assert t["holder_email"] == to
 
 
-@pytest.mark.xfail(strict=True, reason="PENDING orders: GET /api/me/orders items carry no "
-                   "`tickets` yet (addendum B section 4, buyer's order views)")
 def test_buyers_order_list_shows_the_passed_on_ticket_without_code(api):
     ev = make_event(api)
     buyer = register(api)

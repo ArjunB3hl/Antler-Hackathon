@@ -1,16 +1,18 @@
 """POST /api/orgs/{orgId}/orders/{orderId}/refunds (owner only).
 
-Handler order (the spec's precedence 401, 404, 403, 400, 409), modelled on create-order:
+Handler order (the spec's precedence 401, 404, 403, 400, 409). Unlike create-order, a replay
+is never returned before authorization (Astra, REFUND-REPLAY): a demoted former owner
+replaying their own old key gets 403, a removed one 404, and nothing is written.
 1. authenticate (401);
 2. read the Idempotency-Key header and the body, HOLDING any 400 until step 5;
-3. replay: a stored record for (caller, key) with the same fingerprint is returned verbatim;
-4. membership (non-member or unknown org 404), the order must be an order for an event of
-   this org (404), then the role: staff 403;
+3. the caller's CURRENT membership (non-member or unknown org 404), the order must be an
+   order for an event of this org (404), then the role: staff 403;
+4. replay: a stored record for (caller, key) with the same fingerprint is returned verbatim;
 5. raise the held 400; malformed ticket ids are 400 (they cannot be tickets of the order);
 6. ONE transaction (rerun if Postgres picks it as a deadlock victim, app/txretry.py):
-   advisory lock on (caller, key), record re-checked (replay, or remember a conflict),
-   membership re-checked FOR SHARE, then app.refunds.refund_tickets, then the idempotency
-   record with the exact response text.
+   advisory lock on (caller, key), membership re-checked FOR SHARE (404/403), record
+   re-checked (replay, or remember a conflict), then app.refunds.refund_tickets, then the
+   idempotency record with the exact response text.
 
 Idempotency keys share the per-user table and advisory lock of app.idempotency with orders:
 a key is scoped per user across both routes. The fingerprint carries an operation tag, the
@@ -60,13 +62,13 @@ async def _refund(
 ) -> Response:
     async with conn.transaction():
         await idempotency.lock(conn, user["id"], key)
+        await require_member(conn, org_id, user, OWNER_ONLY, lock=True)
         stored = await idempotency.lookup(conn, user["id"], key)
         conflict = None
         if stored is not None:
             if stored.fingerprint == fp:
                 return stored.response()
             conflict = idempotency.conflict()
-        await require_member(conn, org_id, user, OWNER_ONLY, lock=True)
         payload = await refund_tickets(
             conn, org_id=org_id, order_id=order_id, ticket_ids=ticket_ids, conflict=conflict
         )
@@ -104,14 +106,7 @@ async def create_refund(request: Request) -> Response:
             }
         )
 
-    # 3. Replay before anything else is checked.
-    if held_error is None:
-        async with pool.connection() as conn:
-            stored = await idempotency.lookup(conn, user["id"], key)
-        if stored is not None and stored.fingerprint == fp:
-            return stored.response()
-
-    # 4. 404 (org membership, then the order), then 403.
+    # 3. 404 (org membership, then the order), then 403 -- all before any replay.
     async with pool.connection() as conn:
         role = await require_member(conn, org_id, user, ANY_ROLE)
         if not is_well_formed_id(order_id):
@@ -121,6 +116,13 @@ async def create_refund(request: Request) -> Response:
             raise not_found()
     if role != OWNER:
         raise forbidden()
+
+    # 4. Replay (only for an authorized caller).
+    if held_error is None:
+        async with pool.connection() as conn:
+            stored = await idempotency.lookup(conn, user["id"], key)
+        if stored is not None and stored.fingerprint == fp:
+            return stored.response()
 
     # 5. The held 400.
     if held_error is not None:

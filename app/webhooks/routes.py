@@ -93,6 +93,9 @@ def normalize_event_types(values: list[str]) -> list[str]:
 
 # --- SQL -----------------------------------------------------------------------------
 
+# First statement of a list transaction: the membership check and the rows share one snapshot.
+_SNAPSHOT = "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY"
+
 _INSERT_WEBHOOK = f"""
 INSERT INTO webhooks (id, org_id, url, event_types, secret)
 VALUES (%s, %s, %s, %s, %s)
@@ -167,11 +170,15 @@ async def list_webhooks(request: Request) -> JSONResponse:
     user = await authenticate(request)
     org_id = request.path_params["org_id"]
     async with request.app.state.pool.connection() as conn:
-        await require_member(conn, org_id, user, OWNER_ONLY)
-        scope = f"org-webhooks:{org_id}"
-        page = read_page(request, scope)
-        cur = await conn.execute(_LIST_WEBHOOKS, (org_id, page.after, page.limit + 1))
-        rows = await cur.fetchall()
+        # One snapshot for the role check and the rows (finding EVENT-LIST-AUTH): a just-removed
+        # or just-demoted owner cannot receive rows created after the change.
+        async with conn.transaction():
+            await conn.execute(_SNAPSHOT)
+            await require_member(conn, org_id, user, OWNER_ONLY)
+            scope = f"org-webhooks:{org_id}"
+            page = read_page(request, scope)
+            cur = await conn.execute(_LIST_WEBHOOKS, (org_id, page.after, page.limit + 1))
+            rows = await cur.fetchall()
     return JSONResponse(
         finish_page(request, scope, page, rows, seq_of=lambda r: r[_W_SEQ], to_json=webhook_json)
     )
@@ -210,11 +217,13 @@ async def delete_webhook(request: Request) -> Response:
 async def list_attempts(request: Request) -> JSONResponse:
     user = await authenticate(request)
     async with request.app.state.pool.connection() as conn:
-        webhook_id = await _load_live_webhook(conn, request, user)
-        scope = f"webhook-deliveries:{webhook_id}"
-        page = read_page(request, scope)
-        cur = await conn.execute(_LIST_ATTEMPTS, (webhook_id, page.after, page.limit + 1))
-        rows = await cur.fetchall()
+        async with conn.transaction():
+            await conn.execute(_SNAPSHOT)  # one snapshot for the checks and the rows
+            webhook_id = await _load_live_webhook(conn, request, user)
+            scope = f"webhook-deliveries:{webhook_id}"
+            page = read_page(request, scope)
+            cur = await conn.execute(_LIST_ATTEMPTS, (webhook_id, page.after, page.limit + 1))
+            rows = await cur.fetchall()
     return JSONResponse(
         finish_page(request, scope, page, rows, seq_of=lambda r: r[_A_SEQ], to_json=attempt_json)
     )

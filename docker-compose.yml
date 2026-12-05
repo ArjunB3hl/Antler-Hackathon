@@ -54,6 +54,10 @@ services:
     # Gid 70 is the postgres group in the alpine image, so the API can read the 0440 password file.
     group_add:
       - "70"
+    # Lets a webhook receiver on the Docker host be reached as host.docker.internal on Linux too
+    # (Docker Desktop provides the name already). It is still subject to WEBHOOK_ALLOWED_HOSTS.
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     read_only: true
     tmpfs:
       - /tmp

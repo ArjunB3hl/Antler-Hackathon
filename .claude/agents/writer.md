@@ -1,7 +1,7 @@
 ---
 name: writer
 description: Implement one assigned feature, regression test or documentation change from Fable’s design.
-model: claude-haiku-5-5
+model: claude-opus-5-5
 effort: high
 tools: Read, Glob, Grep, Edit, Write, Bash
 ---

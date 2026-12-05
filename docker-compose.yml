@@ -1,0 +1,91 @@
+# Gatehouse stack: Postgres plus the API. `docker compose up` from the repo root starts both.
+# The database password is generated on first boot into the dbsecret volume and is never stored in this repo.
+name: gatehouse
+
+services:
+  db:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    # Generates the password file on first boot (or when it is empty), then starts Postgres.
+    # Compose reads $$ as a literal $, so the shell sees ordinary variables.
+    entrypoint:
+      - sh
+      - -ec
+      - |
+        umask 077
+        dir=/run/gatehouse
+        secret=$$dir/db_password
+        if [ ! -s "$$secret" ]; then
+          tmp=$$(mktemp "$$dir/.db_password.XXXXXX")
+          head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n' > "$$tmp"
+          chown root:postgres "$$tmp"
+          chmod 0440 "$$tmp"
+          mv -f "$$tmp" "$$secret"
+        fi
+        chown root:postgres "$$dir"
+        chmod 0750 "$$dir"
+        chown root:postgres "$$secret"
+        chmod 0440 "$$secret"
+        exec docker-entrypoint.sh postgres
+    environment:
+      POSTGRES_USER: gatehouse
+      POSTGRES_DB: gatehouse
+      POSTGRES_PASSWORD_FILE: /run/gatehouse/db_password
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - dbsecret:/run/gatehouse
+    networks:
+      - backend
+    healthcheck:
+      # 127.0.0.1 matters: during first-boot init Postgres listens only on its unix socket.
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "gatehouse", "-d", "gatehouse"]
+      interval: 1s
+      timeout: 3s
+      retries: 60
+
+  api:
+    build: .
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    ports:
+      - "8080:8080"
+    # Gid 70 is the postgres group in the alpine image, so the API can read the 0440 password file.
+    group_add:
+      - "70"
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    init: true
+    environment:
+      ORDER_HOLD_SECONDS: ${ORDER_HOLD_SECONDS:-600}
+      WEBHOOK_RETRY_BASE_SECONDS: ${WEBHOOK_RETRY_BASE_SECONDS:-2}
+      WEBHOOK_ALLOWED_HOSTS: ${WEBHOOK_ALLOWED_HOSTS:-}
+      DATABASE_HOST: db
+      DATABASE_PORT: "5432"
+      DATABASE_NAME: gatehouse
+      DATABASE_USER: gatehouse
+      DATABASE_PASSWORD_FILE: /run/gatehouse/db_password
+    volumes:
+      - dbsecret:/run/gatehouse:ro
+    networks:
+      - backend
+      - default
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/api/health', timeout=2)"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+networks:
+  backend:
+    internal: true
+
+volumes:
+  pgdata:
+  dbsecret:

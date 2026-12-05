@@ -268,15 +268,19 @@ async def main():
     async with await psycopg.AsyncConnection.connect(CONNINFO) as conn:
         for item in PARAMS["events"]:
             async with conn.transaction():
-                await record_event(conn, org_id=PARAMS["org_id"], event_type=item["type"], data=item["data"])
+                await record_event(conn, org_id=PARAMS["org_id"], event_type=item["type"], data=item["data"],
+                                   ticketing_event_id=item.get("ticketing_event_id"))
     print(json.dumps({"ok": True}))
 asyncio.run(main())
 '''
 
 
-def record_events(org_id: str, events: list[tuple[str, dict]]) -> None:
-    """Call the real record_event inside the api container, one committed transaction each."""
-    out = run_in_api(_RECORD_SCRIPT, {"org_id": org_id, "events": [{"type": t, "data": d} for t, d in events]})
+def record_events(org_id: str, events: list[tuple]) -> None:
+    """Call the real record_event inside the api container, one committed transaction each.
+
+    Each item is (type, data) or (type, data, ticketing_event_id)."""
+    items = [{"type": e[0], "data": e[1], "ticketing_event_id": e[2] if len(e) > 2 else None} for e in events]
+    out = run_in_api(_RECORD_SCRIPT, {"org_id": org_id, "events": items})
     assert out == {"ok": True}
 
 

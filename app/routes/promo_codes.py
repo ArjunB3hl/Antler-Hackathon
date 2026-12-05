@@ -16,7 +16,6 @@ against checkout, which counts redemptions under the same row lock. These routes
 
 from __future__ import annotations
 
-import re
 import uuid
 from datetime import datetime
 from typing import Annotated, Any, Literal
@@ -35,25 +34,15 @@ from app.pagination import finish_page, read_page
 from app.routes.events import _require_covered, _require_event_covered
 from app.timeutil import parse_instant
 from app.txretry import with_deadlock_retry
-from app.validation import is_well_formed_id
+from app.validation import PromoCodeText, canonical_promo_code, is_well_formed_id
 
 INT_MAX = 2_147_483_647  # the integer columns' upper bound: anything above is a 400, never a 500
-_CODE = re.compile(r"[A-Za-z0-9-]{4,32}")
-
-
-def _check_code(value: str) -> str:
-    if _CODE.fullmatch(value) is None:
-        raise ValueError("must be 4 to 32 letters, digits or hyphens")
-    return value
-
-
 def _positive_int(value: int) -> int:
     if not 1 <= value <= INT_MAX:
         raise ValueError(f"must be an integer from 1 to {INT_MAX:,}")
     return value
 
 
-PromoCodeText = Annotated[str, AfterValidator(_check_code)]
 PositiveInt = Annotated[int, AfterValidator(_positive_int)]
 
 
@@ -196,7 +185,8 @@ async def create_promo_code(request: Request) -> JSONResponse:
     if starts_at is not None and ends_at is not None and ends_at <= starts_at:
         raise _invalid("Invalid request body: ends_at must be after starts_at")
     type_ids = _dedupe(body.ticket_type_ids)
-    code = body.code.upper()
+    code = canonical_promo_code(body.code)
+    assert code is not None  # PromoCodeText already validated it
 
     async def work(conn: AsyncConnection) -> tuple:
         async with conn.transaction():

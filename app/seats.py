@@ -7,13 +7,16 @@ that lock is the ONLY seat lock: no seat-row locks and no SKIP LOCKED. So two or
 for the same seat serialize on the ticket type, and the second sees the first one's result.
 
 Statuses: `available` (order_id NULL), `held` (a pending order has it), `sold` (a paid order
-has it). Labels are matched case-insensitively through `label_key = lower(label)` and returned
-as created.
+has it). Labels are matched case-insensitively through `label_key` = casefold of the NFC label,
+computed in Python (app.validation.seat_label_key; for ASCII the same as lower()), and returned
+as created (NFC).
 """
 
 from __future__ import annotations
 
 from psycopg import AsyncConnection
+
+from app.validation import seat_label_key
 
 _RESOLVE = """
 SELECT id, label, status FROM seats
@@ -36,8 +39,8 @@ SELECT ticket_type_id, id, label FROM seats WHERE order_id = %s ORDER BY seq
 
 
 def label_key(label: str) -> str:
-    """How a seat label is matched (the stored `label_key`)."""
-    return label.lower()
+    """How a seat label is matched (the stored `label_key`): app.validation.seat_label_key."""
+    return seat_label_key(label)
 
 
 async def resolve_seats(conn: AsyncConnection, ticket_type_id: str,

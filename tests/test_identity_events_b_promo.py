@@ -111,7 +111,9 @@ def test_staff_can_create(local_api, ctx):
 
 @pytest.mark.parametrize("overrides", [
     {"code": "abc"}, {"code": "x" * 33}, {"code": "has space"}, {"code": "under_score"},
-    {"code": "ÄBCD"}, {"code": 1234}, {"code": None},
+    # "ÄBCD" was here: Unicode letters are accepted since Arjun's decision of 2026-12-05
+    # (DECISIONS.md; tests/test_addendum_b_unicode_and_offsets.py).
+    {"code": 1234}, {"code": None},
     {"discount_type": "fixed"}, {"discount_type": None},
     {"discount_value": 0}, {"discount_value": 101}, {"discount_value": "10"}, {"discount_value": 10.0},
     {"discount_value": True},

@@ -1,31 +1,31 @@
-# Gatehouse build chat
+# My chat logs
 
-These edited notes follow the December 5 build through integration commit `1bf01fb`. Arjun made the product calls, Fable coordinated the writers, and independent testers checked the running API. Quoted lines are excerpts from Fable’s T3 chat. The test results below belong to the commits named in each entry.
+These are highlights from my December 5 T3 Code chat with Fable. I’ve included a few quotes and the commits where the team checked the results.
 
-## Base spec · When did an oversized request count as handled?
+## Large requests
 
-The server could reject a request while the client was still writing it. On `faf214d`, a client sending a 2 MiB body saw a broken pipe before it could read the API error. The writer fixed the response path in `de2cee6`. An independent tester repeated the requests on `a7ca62a` with a client that finished writing before reading the response.
+On `faf214d`, sending a 2 MiB request could break the connection before the client saw the error. The writer fixed it in `de2cee6`. An independent tester tried again on `a7ca62a`. Fable shared the tester’s result.
 
 > “36 of 36 bodies at 2 MB and 8 MB got 413 from a write-then-read client, with no broken pipes.”
 
-The supported behavior has a boundary. Above 16 MiB the connection can still close. The tester recorded that limit alongside the passing result.
+For requests over 16 MiB, the connection can still close.
 
-## Addendum A · What happens when staff lose their last team?
+## What happens when someone leaves their last team?
 
-A staff member assigned only to Music can see Music events, events in its descendant teams, and unassigned events. Removing their last team restores ordinary staff access across the organization. If they led Music, that same removal takes away the authority they had as its lead.
+A staff member assigned only to Music can see events in Music and its subteams, plus events with no team. Once they leave their last team, they can see events across the organization again. They also lose any permissions they had as Music lead.
 
-That made one membership change a useful check across features. After removal, a Sports attendee export should become available, a Music refund should be refused for that staff member, and their lead webhook should receive no new Music payment notification. The writers covered these rules across [door access](../tests/test_door_teams.py), [refund permissions](../tests/test_refunds_waitlist_teams.py), and [webhook recipients](../tests/test_webhooks_teams.py). The [team addendum](../event/addendum-a-teams.md) defines the expected behavior.
+That gave us three things to check. The former lead should be able to export the Sports attendee list again. A Music refund should be refused. Their old lead webhook should stop receiving Music payment notifications. [Team rules](../event/addendum-a-teams.md) · [Attendee tests](../tests/test_door_teams.py) · [Refund tests](../tests/test_refunds_waitlist_teams.py) · [Webhook tests](../tests/test_webhooks_teams.py)
 
-## Performance · Could an owner list orders within 500 ms?
+## A slow order list
 
-On `e92369a`, the organization order list took **598.484 ms at p95**. Orders changed the database query to read each page and its line items in one statement. The independent benchmark on `cd33cbe` used 50 clients and 500 requests to that route. All 500 returned HTTP 200, and **p95 fell to 68.325 ms**. The [benchmark record](../README.md#performance) includes the fixture sizes and timings for the other six routes.
+Our target was 500 ms at the 95th percentile. On `e92369a`, the order list took 598 ms by that measure. The Orders writer changed the database query to fetch each page and its line items together. On `cd33cbe`, an independent tester ran 500 requests with 50 clients. All 500 succeeded, and the 95th percentile fell to 68 ms. [Full benchmark](../README.md#performance)
 
-## Addendum B · What did checkout reserve, and what did cancellation return?
+## Seats, promo codes, and refunds
 
-Orders took the lead because a successful checkout had to reserve both a particular seat and a promo redemption while fixing the ticket price. The writer tested two buyers asking for the same seat and two buyers claiming the final promo use. Those are separate cases so that a working seat lock cannot mask a broken promo limit. The checkout checkpoint was `2e36b1d`. The [pricing and seat rules](../event/addendum-b-promo-transfers-seats-fees.md) explain why cancelling an unpaid order releases the redemption while refunding a paid ticket leaves it used.
+Checkout reserves a seat and a promo use and records the ticket price. The writer tested two races separately. In one, two buyers wanted the same seat. In the other, they wanted the last use of a promo code. The tests landed in `2e36b1d`. Cancelling an unpaid order frees the promo use. Refunding a paid ticket leaves it used. [Checkout rules](../event/addendum-b-promo-transfers-seats-fees.md)
 
-Later, two routes produced the same webhook with different fields. A direct refund included both the refund and its order. Cancelling an event sent only the order. **Arjun chose `{refund, order}` for both paths.** Refunds implemented the decision in `686fc93`, and the Webhooks writer checked the payload at the receiving end. Fable described what arrived in the receiver test.
+I chose to include both the refund and the order in the webhook when an event is cancelled, just as we do for a direct refund. The writer made the change in `686fc93`. Fable reported what the receiver saw.
 
 > “cancelling the event produced exactly one `order.refunded` for the paid order, with data keys exactly `{refund, order}`.”
 
-The receiver test was merged into `integration` at `1bf01fb`. The [decision register](../DECISIONS.md) records the other spec interpretations and their status.
+The receiver test landed in `1bf01fb`. [Decision register](../DECISIONS.md)

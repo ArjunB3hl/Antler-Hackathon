@@ -10,7 +10,10 @@ replaying their own old key gets 403, a removed one 404, and nothing is written.
    (app.refunds.refund_denial, Addendum A): the caller must cover the event (else the same
    404) and be the org owner or lead it now (else 403);
 4. (no replay outside the transaction: MON-REFUND-REPLAY-TOCTOU);
-5. raise the held 400; malformed ticket ids are 400 (they cannot be tickets of the order);
+5. raise the held 400; malformed ticket ids are 400 (they cannot be tickets of the order).
+   Exception (REF-01, Arjun 2026-12-05): a body that is exactly `{"ticket_ids": []}` with a
+   valid key goes on to step 6, where under the locks a pending or cancelled order gives
+   409 (idempotency_conflict, else invalid_order_state) and any other order the same 400;
 6. ONE transaction (rerun if Postgres picks it as a deadlock victim, app/txretry.py):
    advisory lock on (caller, key), membership FOR SHARE, the order's event FOR SHARE with its
    team_id read under that lock, the scope re-checked (`load_scope` in this transaction),
@@ -36,9 +39,9 @@ from starlette.responses import JSONResponse, Response
 from app import idempotency
 from app.auth import authenticate
 from app.errors import ApiError
-from app.http import StrictBody, read_json_object
+from app.http import StrictBody, read_json_dict, validate_json_object
 from app.orgs import ANY_ROLE, not_found, require_member
-from app.refunds import lock_event_of_order, refund_denial, refund_tickets
+from app.refunds import lock_event_of_order, refund_denial, refund_tickets, refuse_empty_refund
 from app.teams import load_scope
 from app.txretry import with_deadlock_retry
 from app.validation import is_well_formed_id
@@ -63,7 +66,8 @@ WHERE o.id = %s AND e.org_id = %s
 
 
 async def _refund(
-    conn, user, key: str, org_id: str, order_id: str, ticket_ids: list[str], fp: bytes
+    conn, user, key: str, org_id: str, order_id: str, ticket_ids: list[str], fp: bytes,
+    empty_list: ApiError | None = None,
 ) -> Response:
     async with conn.transaction():
         await idempotency.lock(conn, user["id"], key)
@@ -79,6 +83,10 @@ async def _refund(
             if stored.fingerprint == fp:
                 return stored.response()
             conflict = idempotency.conflict()
+        if empty_list is not None:  # REF-01: always a refusal, nothing written or stored
+            raise await refuse_empty_refund(
+                conn, order_id=order_id, conflict=conflict, empty_list=empty_list
+            )
         payload = await refund_tickets(
             conn, org_id=org_id, order_id=order_id, ticket_ids=ticket_ids, conflict=conflict
         )
@@ -96,17 +104,29 @@ async def create_refund(request: Request) -> Response:
     # 2. Parse, holding any 400 until after the 404 and 403 checks.
     held_error: ApiError | None = None
     key = body = None
+    empty_list: ApiError | None = None  # REF-01: the 400 of exactly {"ticket_ids": []}
     try:
         key = idempotency.parse_key(request)
     except ApiError as exc:
         held_error = exc
     try:
-        body = await read_json_object(request, RefundBody)
+        data = await read_json_dict(request)
+        try:
+            body = validate_json_object(data, RefundBody)
+        except ApiError as exc:
+            if data == {"ticket_ids": []} and held_error is None:
+                empty_list = exc
+            else:
+                raise
     except ApiError as exc:
         held_error = held_error or exc
 
     fp = b""
-    if body is not None:
+    if empty_list is not None:
+        fp = idempotency.fingerprint(
+            {"op": "refund", "org_id": org_id, "order_id": order_id, "ticket_ids": []}
+        )
+    elif body is not None:
         fp = idempotency.fingerprint(
             {
                 "op": "refund",
@@ -139,7 +159,12 @@ async def create_refund(request: Request) -> Response:
     # 5. The held 400.
     if held_error is not None:
         raise held_error
-    assert key is not None and body is not None
+    assert key is not None
+    if empty_list is not None:
+        return await with_deadlock_retry(
+            pool, lambda conn: _refund(conn, user, key, org_id, order_id, [], fp, empty_list)
+        )
+    assert body is not None
     if any(not is_well_formed_id(t) for t in body.ticket_ids):
         raise ApiError(400, "validation_error", "Every ticket must belong to this order")
 

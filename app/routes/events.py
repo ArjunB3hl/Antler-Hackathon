@@ -39,6 +39,7 @@ from app.validation import (
     FeeCents,
     PriceCents,
     SeatLabel,
+    seat_label_key,
     Quantity,
     TaxRateBps,
     TimeZoneName,
@@ -165,7 +166,7 @@ def _inventory_of(body: CreateTicketTypeBody) -> tuple[int, list[str] | None]:
     labels = body.seats
     if not 1 <= len(labels) <= MAX_SEATS:
         raise _invalid(f"Invalid request body: seats must list 1 to {MAX_SEATS:,} labels")
-    if len({label.lower() for label in labels}) != len(labels):
+    if len({seat_label_key(label) for label in labels}) != len(labels):
         raise _invalid("Invalid request body: seat labels must be unique, ignoring case")
     return len(labels), labels
 
@@ -204,11 +205,12 @@ RETURNING {TICKET_TYPE_COLUMNS}
 """
 
 # One statement for up to 5,000 seats. Rows are produced in list order, so the identity `seq`
-# (the seat-map order) follows the order the labels were sent.
+# (the seat-map order) follows the order the labels were sent. The match key is computed in
+# Python (app.validation.seat_label_key), never with SQL lower().
 _INSERT_SEATS = """
 INSERT INTO seats (id, ticket_type_id, label, label_key)
-SELECT gen_random_uuid()::text, %s, u.label, lower(u.label)
-FROM unnest(%s::text[]) WITH ORDINALITY AS u(label, n)
+SELECT gen_random_uuid()::text, %s, u.label, u.label_key
+FROM unnest(%s::text[], %s::text[]) WITH ORDINALITY AS u(label, label_key, n)
 ORDER BY u.n
 """
 
@@ -363,7 +365,10 @@ async def create_ticket_type(request: Request) -> JSONResponse:
             )
             row = await cur.fetchone()
             if seat_labels is not None:
-                await conn.execute(_INSERT_SEATS, (tt_id, seat_labels))
+                await conn.execute(
+                    _INSERT_SEATS,
+                    (tt_id, seat_labels, [seat_label_key(label) for label in seat_labels]),
+                )
     return JSONResponse({"ticket_type": ticket_type_json(row)}, status_code=201)
 
 

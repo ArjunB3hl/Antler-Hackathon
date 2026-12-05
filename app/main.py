@@ -26,6 +26,7 @@ from app.logging_setup import access_line, new_error_id, safe_method
 from app.route_labels import SCOPE_KEY, resolve_route_template, route_label
 from app.routes import api_routes
 from app.security import create_hash_limiter
+from app.webhooks.delivery import start_delivery_worker
 
 access_log = logging.getLogger("gatehouse.access")
 error_log = logging.getLogger("gatehouse.errors")
@@ -41,6 +42,7 @@ async def lifespan(app: Starlette) -> AsyncIterator[None]:
     await pool.open(wait=False)
     app.state.pool = pool
     app.state.hash_limiter = create_hash_limiter()
+    app.state.webhook_worker = start_delivery_worker()  # own pool; cancelled at shutdown
     try:
         yield
     finally:

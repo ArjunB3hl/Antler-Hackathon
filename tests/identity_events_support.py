@@ -157,3 +157,41 @@ def send_many(api, requests: list[Request], timeout: float = 30.0):
 
     with ThreadPoolExecutor(max_workers=len(requests)) as pool:
         return [f.result() for f in [pool.submit(go, r) for r in requests]]
+
+
+def event_body(**overrides) -> dict:
+    body = {
+        "title": "Launch Night",
+        "description": "Doors at 7",
+        "timezone": "America/Toronto",
+        "starts_at_local": "2027-06-01T19:00",
+        "ends_at_local": "2027-06-01T23:00",
+    }
+    body.update(overrides)
+    return body
+
+
+def create_event(api, user: User, org_id: str, **overrides) -> dict:
+    reply = api.send(Request("POST", f"/api/orgs/{org_id}/events", event_body(**overrides), user.auth))
+    assert reply.status == 201
+    return reply.json()["event"]
+
+
+def add_ticket_type(api, user: User, org_id: str, event_id: str, **overrides) -> dict:
+    body = {"name": "General admission", "price_cents": 2500, "quantity": 100}
+    body.update(overrides)
+    reply = api.send(Request("POST", f"/api/orgs/{org_id}/events/{event_id}/ticket-types", body, user.auth))
+    assert reply.status == 201
+    return reply.json()["ticket_type"]
+
+
+def publish(api, user: User, org_id: str, event_id: str):
+    return api.send(Request("POST", f"/api/orgs/{org_id}/events/{event_id}/publish", headers=user.auth))
+
+
+def published_event(api, user: User, org_id: str, **overrides) -> dict:
+    event = create_event(api, user, org_id, **overrides)
+    add_ticket_type(api, user, org_id, event["id"])
+    reply = publish(api, user, org_id, event["id"])
+    assert reply.status == 200
+    return reply.json()["event"]

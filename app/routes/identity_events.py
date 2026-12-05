@@ -6,10 +6,23 @@ from __future__ import annotations
 from starlette.routing import Route
 
 from app.routes.auth import login, logout
+from app.routes.events import (
+    get_org_event,
+    list_org_events,
+    list_public_events,
+    patch_event,
+    patch_ticket_type,
+)
 from app.routes.orgs import list_my_orgs
 
 IDENTITY_EVENTS_ROUTES = [
     Route("/auth/login", login, methods=["POST"]),
     Route("/auth/logout", logout, methods=["POST"]),
     Route("/orgs", list_my_orgs, methods=["GET"]),
+    Route("/orgs/{org_id}/events", list_org_events, methods=["GET"]),
+    Route("/orgs/{org_id}/events/{event_id}", get_org_event, methods=["GET"]),
+    Route("/orgs/{org_id}/events/{event_id}", patch_event, methods=["PATCH"]),
+    Route("/orgs/{org_id}/events/{event_id}/ticket-types/{tt_id}", patch_ticket_type,
+          methods=["PATCH"]),
+    Route("/events", list_public_events, methods=["GET"]),
 ]

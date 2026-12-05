@@ -129,3 +129,32 @@ def test_cursors_work_across_workers(local_api, user):
         reply = local_api.send(Request("GET", f"/api/orgs?limit=1&cursor={cursor}", headers=user.auth))
         assert reply.status == 200
         assert [o["id"] for o in reply.json()["items"]] == created[1:2]
+
+
+def test_restart_assisted_cursor_survives_api_restart(local_api, user):
+    """Astra CURSOR-IO: the key lives in the database, so a cursor outlives a restart.
+
+    Restarts the api service of the stack named by GATEHOUSE_COMPOSE (skips when unset).
+    """
+    import os
+    import shlex
+    import subprocess
+    import time
+
+    from tests.identity_events_support import REPO_ROOT
+
+    raw = os.environ.get("GATEHOUSE_COMPOSE", "").strip()
+    if not raw:
+        pytest.skip("restart-assisted: set GATEHOUSE_COMPOSE to the compose command of the stack under test")
+    created = [create_org(local_api, user)["id"] for _ in range(3)]
+    cursor = local_api.send(Request("GET", "/api/orgs?limit=1", headers=user.auth)).json()["next_cursor"]
+    result = subprocess.run([*shlex.split(raw), "restart", "api"], cwd=REPO_ROOT,
+                            capture_output=True, text=True, timeout=120)
+    assert result.returncode == 0, "restart failed"
+    deadline = time.monotonic() + 60
+    while local_api.send(Request("GET", "/api/health")).status != 200:
+        assert time.monotonic() < deadline
+        time.sleep(0.5)
+    reply = local_api.send(Request("GET", f"/api/orgs?limit=1&cursor={cursor}", headers=user.auth))
+    assert reply.status == 200
+    assert [o["id"] for o in reply.json()["items"]] == created[1:2]

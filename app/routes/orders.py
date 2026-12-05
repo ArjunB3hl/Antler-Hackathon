@@ -24,7 +24,7 @@ from __future__ import annotations
 
 import uuid
 from datetime import timedelta
-from typing import Annotated
+from typing import Annotated, Any
 
 from pydantic import AfterValidator
 from starlette.requests import Request
@@ -37,9 +37,9 @@ from app.errors import ApiError
 from app.http import StrictBody, read_json_object
 from app.identity import email_key
 from app.txretry import with_deadlock_retry
-from app.inventory import expire_due_orders
+from app.inventory import expire_due_orders, expire_order
 from app.orders import ORDER_COLUMNS, issue_tickets, order_with_tickets
-from app.orgs import ANY_ROLE, not_found, require_member
+from app.orgs import ANY_ROLE, forbidden, not_found, require_member
 from app.validation import is_well_formed_id
 
 EXPIRY_BATCH = 100
@@ -298,8 +298,121 @@ async def get_order(request: Request) -> JSONResponse:
     return JSONResponse(payload)
 
 
+# --- pay ----------------------------------------------------------------------------------------
+
+SUCCESS_CARD = "4242424242424242"
+DECLINE_CARD = "4000000000000002"
+
+
+class PayBody(StrictBody):
+    # Any JSON value: a missing field is validation_error, a value of any other kind or any
+    # other string is invalid_card. The value is never stored, logged or echoed.
+    card_number: Any
+
+
+def _invalid_state() -> ApiError:
+    return ApiError(409, "invalid_order_state", "The order is not pending")
+
+
+_ORDER_OWNERSHIP = (
+    "SELECT o.user_id, e.org_id FROM orders o JOIN events e ON e.id = o.event_id WHERE o.id = %s"
+)
+_LOCK_ORDER = f"SELECT {ORDER_COLUMNS} FROM orders WHERE id = %s FOR NO KEY UPDATE"
+_ITEMS_FOR_PAY = (
+    "SELECT ticket_type_id, quantity, unit_price_cents FROM order_items "
+    "WHERE order_id = %s ORDER BY ticket_type_id"
+)
+_HOLD_TO_SOLD = "UPDATE ticket_types SET held = held - %s, sold = sold + %s WHERE id = %s"
+_MARK_PAID = f"""
+UPDATE orders SET status = 'paid', paid_at = %s, card_last4 = %s
+WHERE id = %s
+RETURNING {ORDER_COLUMNS}
+"""
+_INSERT_LEDGER = (
+    "INSERT INTO ledger_entries (id, org_id, order_id, type, amount_cents) "
+    "VALUES (%s, %s, %s, %s, %s)"
+)
+
+
+async def load_own_order(request: Request, user) -> tuple[str, str]:
+    """Pay and cancel: (order_id, org_id) when the caller is the buyer.
+
+    Unknown or malformed id, or a caller who is neither the buyer nor an owner or staff of
+    the event's org -> 404; an owner or staff member who is not the buyer -> 403.
+    """
+    order_id = request.path_params["order_id"]
+    if not is_well_formed_id(order_id):
+        raise not_found()
+    async with request.app.state.pool.connection() as conn:
+        cur = await conn.execute(_ORDER_OWNERSHIP, (order_id,))
+        row = await cur.fetchone()
+        if row is None:
+            raise not_found()
+        buyer_id, org_id = row
+        if buyer_id != user["id"]:
+            await require_member(conn, org_id, user, ANY_ROLE)
+            raise forbidden()
+    return order_id, org_id
+
+
+async def _pay(conn, order_id: str, org_id: str, user, succeed: bool) -> Response:
+    """One transaction under the order's row lock (lock order: order -> ticket types)."""
+    expired = False
+    async with conn.transaction():
+        cur = await conn.execute(_LOCK_ORDER, (order_id,))
+        order_row = await cur.fetchone()
+        status, expires_at = order_row[3], order_row[5]
+        if status != "pending":
+            raise _invalid_state()
+        cur = await conn.execute("SELECT clock_timestamp()")
+        (now,) = await cur.fetchone()
+        if expires_at <= now:
+            # Expire it here and COMMIT that; the 409 is raised after the block so raising
+            # does not roll the expiry back.
+            await expire_order(conn, order_id)
+            expired = True
+        elif not succeed:
+            raise ApiError(402, "payment_declined", "The card was declined")
+        else:
+            cur = await conn.execute(_ITEMS_FOR_PAY, (order_id,))
+            items = await cur.fetchall()
+            for tt_id, qty, _price in items:  # ascending ticket-type id
+                await conn.execute(_HOLD_TO_SOLD, (qty, qty, tt_id))
+            cur = await conn.execute(_MARK_PAID, (now, SUCCESS_CARD[-4:], order_id))
+            order_row = await cur.fetchone()
+            await issue_tickets(
+                conn, order_id, order_row[2], items,
+                holder_email=user["email"], holder_email_key=email_key(user["email"]),
+                holder_name=user["name"],
+            )
+            await conn.execute(
+                _INSERT_LEDGER, (str(uuid.uuid4()), org_id, order_id, "payment", order_row[4])
+            )
+            payload = await order_with_tickets(conn, order_row)
+            # WEBHOOK: record_event(conn, org_id=org_id, event_type="order.paid",
+            #                       data={"order": payload["order"]})  -- same transaction
+    if expired:
+        raise _invalid_state()
+    return JSONResponse(payload)
+
+
+async def pay_order(request: Request) -> Response:
+    """401 -> 404 -> 403 -> 400 -> 409/402, then one transaction under the order row lock."""
+    user = await authenticate(request)
+    order_id, org_id = await load_own_order(request, user)
+    body = await read_json_object(request, PayBody)
+    card = body.card_number
+    if not isinstance(card, str) or card not in (SUCCESS_CARD, DECLINE_CARD):
+        raise ApiError(400, "invalid_card", "The card number is not valid")
+    succeed = card == SUCCESS_CARD
+    return await with_deadlock_retry(
+        request.app.state.pool, lambda conn: _pay(conn, order_id, org_id, user, succeed)
+    )
+
+
 # Mounted under /api by app.routes (one `*ORDER_ROUTES,` line there).
 ORDER_ROUTES = [
     Route("/events/{event_id}/orders", create_order, methods=["POST"]),
     Route("/orders/{order_id}", get_order, methods=["GET"]),
+    Route("/orders/{order_id}/pay", pay_order, methods=["POST"]),
 ]

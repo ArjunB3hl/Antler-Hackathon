@@ -60,3 +60,24 @@ def db_sql():
         return result.stdout.strip()
 
     return run
+
+
+@pytest.fixture
+def service_logs():
+    """`service_logs(service, since) -> text` of the stack under test. Skips when GATEHOUSE_COMPOSE is unset.
+
+    Callers only search the text; they never print it.
+    """
+    prefix = compose_prefix()
+    if prefix is None:
+        pytest.skip(SKIP_REASON)
+
+    def run(service: str, since: str = "15m") -> str:
+        result = subprocess.run(
+            [*prefix, "logs", "--no-color", "--since", since, service],
+            cwd=REPO_ROOT, capture_output=True, text=True, timeout=60,
+        )
+        assert result.returncode == 0, "compose logs failed"
+        return result.stdout + result.stderr
+
+    return run

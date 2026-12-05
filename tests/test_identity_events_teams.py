@@ -21,6 +21,7 @@ from tests.http_harness import Request
 from tests.identity_events_support import (
     assert_error,
     create_org,
+    db_sql,  # noqa: F401  (fixture)
     publish,
     add_ticket_type,
     register,
@@ -321,3 +322,35 @@ def test_remove_team_member_rules(local_api, world):
     assert_error(remove_team_member(lead, org, teams["M"], MISSING, expect=None), 404, "not_found")
     remove_team_member(owner, org, teams["S"], two.id)  # owner: even the last team
     remove_team_member(owner, org, teams["T"], lead.id)
+
+
+def test_db_assisted_lead_user_ids_and_leads_sql_on_postgres(local_api, world, db_sql):
+    """lead_user_ids' query and the LEADS_SQL / COVERS_SQL predicates, run on Postgres itself
+    (other lanes call them; empty arrays are the common case)."""
+    from app.teams import _LEADS_OF, COVERS_SQL, LEADS_SQL
+    from tests.identity_events_support import checked_id
+
+    toronto_lead, music_member, vancouver_lead = (staff(local_api, world.owner, world.org) for _ in range(3))
+    add_team_member(world.owner, world.org, world.teams["T"], toronto_lead.id, "lead")
+    add_team_member(world.owner, world.org, world.teams["M"], music_member.id, "member")
+    add_team_member(world.owner, world.org, world.teams["V"], vancouver_lead.id, "lead")
+
+    def leads_of(team_id: str) -> set[str]:
+        sql = _LEADS_OF.replace("%(team_id)s", f"'{checked_id(team_id)}'").replace("%(max_depth)s", "5")
+        return set(filter(None, db_sql(sql).splitlines()))
+
+    assert leads_of(world.teams["L"]) == {toronto_lead.id}
+    assert leads_of(world.teams["V"]) == {vancouver_lead.id}
+    assert leads_of(world.teams["M"]) == {toronto_lead.id}
+
+    org = checked_id(world.org)
+
+    def count(fragment: str, flag: str, array: str) -> int:
+        pred = fragment.format(col="team_id").replace("%s", flag, 1).replace("%s", array, 1)
+        return int(db_sql(f"SELECT count(*) FROM events WHERE org_id = '{org}' AND {pred}"))
+
+    assert count(LEADS_SQL, "false", "'{}'") == 0
+    assert count(LEADS_SQL, "true", "'{}'") == 6
+    assert count(COVERS_SQL, "false", "'{}'") == 1  # only the event with no team
+    music = checked_id(world.teams["M"])
+    assert count(LEADS_SQL, "false", f"ARRAY['{music}']") == 1

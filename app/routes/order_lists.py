@@ -14,15 +14,14 @@ from collections import defaultdict
 from typing import Any
 
 from starlette.requests import Request
-from starlette.responses import JSONResponse
+from starlette.responses import JSONResponse, Response
 
 from app.auth import authenticate
 from app.identity import email_key
 from app.order_scope import ORG_ORDERS_COVERED, org_list_scope
 from app.orders import (
-    ITEM_SEATS_SQL, ORDER_COLUMNS, ORDER_COLUMNS_O, ORDER_KEYS, TICKET_COLUMNS, may_see_code,
-    order_json,
-    ticket_holder_key, ticket_json,
+    ITEM_SEATS_SQL, ORDER_COLUMNS, ORDER_COLUMNS_O, ORDER_KEYS, TICKET_COLUMNS, json_bytes,
+    order_json, ticket_json, tickets_json_by_order,
 )
 from app.pagination import Page, finish_page, read_page
 
@@ -67,10 +66,6 @@ SELECT i.order_id, i.ticket_type_id, i.quantity, i.unit_price_cents, i.unit_disc
 FROM order_items i JOIN ticket_types t ON t.id = i.ticket_type_id
 WHERE i.order_id = ANY(%s)
 ORDER BY t.seq
-"""
-# Addendum B (R1.5): the tickets of a page of the caller's orders, in one query.
-_TICKETS_OF_ORDERS = f"""
-SELECT {TICKET_COLUMNS} FROM tickets WHERE order_id = ANY(%s) ORDER BY seq
 """
 _MY_TICKETS = f"""
 SELECT {TICKET_COLUMNS}, seq FROM tickets
@@ -126,44 +121,50 @@ def _order_item_json(items: dict[str, list[tuple]]):
     return to_json
 
 
-async def my_orders(request: Request) -> JSONResponse:
+async def my_orders(request: Request) -> Response:
     """The caller's orders, each carrying its tickets like GET /api/orders/{id} (Addendum B
     R1.5): every ticket listed, `code` only on tickets the caller still holds. Orders, items
-    and tickets come from one snapshot, with one items query and one tickets query per page."""
+    and tickets come from one snapshot, with one items query and one tickets read per page.
+
+    Work is bounded (security audit, finding 1): only the orders that are returned are
+    hydrated (never the lookahead row); a page ends early, with a next_cursor, once its orders
+    carry PAGE_TICKET_BUDGET units (the first order of a page is always returned whole, however
+    large); and tickets are turned into JSON bytes batch by batch instead of being held as rows
+    and dicts (app.orders.tickets_json_by_order)."""
     user = await authenticate(request)
     scope = f"me-orders:{user['id']}"
     page = read_page(request, scope)
-    tickets: dict[str, list[tuple]] = defaultdict(list)
+    viewer_key = email_key(user["email"])
+    tickets: dict[str, bytearray] = {}
     async with request.app.state.pool.connection() as conn:
         async with conn.transaction():
             await conn.execute(_READ_ONLY_SNAPSHOT)
             cur = await conn.execute(_MY_ORDERS, (user["id"], page.after, page.limit + 1))
             rows = await cur.fetchall()
-            # Only the orders that will be returned are hydrated: never the lookahead row, and
-            # no more orders than fit the page's ticket budget (see _within_ticket_budget).
             head, items = await _orders_page(conn, rows[: page.limit])
             kept = _within_ticket_budget(head, items)
             if kept < len(head):
                 rows, page = rows[: kept + 1], Page(limit=kept, after=page.after)
             head = head[:kept]
             if head:
-                cur = await conn.execute(_TICKETS_OF_ORDERS, ([row[0] for row in head],))
-                for ticket in await cur.fetchall():
-                    tickets[ticket[1]].append(ticket)  # TICKET_COLUMNS: order_id second
-    viewer_key = email_key(user["email"])
+                tickets = await tickets_json_by_order(
+                    conn, [row[0] for row in head], viewer_email_key=viewer_key)
     to_order = _order_item_json(items)
-
-    def to_json(row: tuple) -> dict[str, Any]:
-        body = to_order(row)
-        body["tickets"] = [
-            ticket_json(t, include_code=may_see_code(ticket_holder_key(t),
-                                                     viewer_email_key=viewer_key))
-            for t in tickets.get(row[0], [])
-        ]
-        return body
-
-    body = finish_page(request, scope, page, rows, lambda row: row[-1], to_json)
-    return JSONResponse(body)
+    # finish_page picks the visible rows and the cursor; the body is assembled as bytes with the
+    # same key order as before: each order's own keys, then "tickets".
+    shell = finish_page(request, scope, page, rows, lambda row: row[-1], lambda row: row)
+    body = bytearray(b'{"items":[')
+    for n, row in enumerate(shell["items"]):
+        if n:
+            body += b","
+        body += json_bytes(to_order(row))[:-1]
+        body += b',"tickets":['
+        body += tickets.pop(row[0], b"")
+        body += b"]}"
+    body += b'],"next_cursor":'
+    body += json_bytes(shell["next_cursor"])
+    body += b"}"
+    return Response(bytes(body), 200, media_type="application/json")
 
 
 async def org_orders(request: Request) -> JSONResponse:

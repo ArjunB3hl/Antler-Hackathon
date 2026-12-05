@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import secrets
 import uuid
 from typing import Any
@@ -169,6 +170,73 @@ async def order_with_tickets(
             for t in tickets
         ],
     }
+
+
+# --- large orders: tickets serialized batch by batch (security audit, finding 1) -----------
+#
+# An order may hold up to 1,000 tickets per ticket type over any number of types, and the buyer
+# always gets every ticket. Reading them all into rows, then dicts, then one JSON text held
+# several copies of the largest order in the worker at once. These helpers read the tickets
+# through a server-side cursor TICKET_READ_BATCH at a time and keep only the finished JSON
+# bytes, yielding to the event loop between batches, so the worker's extra memory is about the
+# size of the response and other requests are served while a large order is being read.
+
+TICKET_READ_BATCH = 1_000
+_TICKETS_OF_ORDERS_SEQ = f"SELECT {TICKET_COLUMNS} FROM tickets WHERE order_id = ANY(%s) ORDER BY seq"
+
+
+def json_bytes(value: Any) -> bytes:
+    """Exactly the bytes starlette's JSONResponse would send for `value`."""
+    return json.dumps(value, ensure_ascii=False, allow_nan=False, indent=None,
+                      separators=(",", ":")).encode("utf-8")
+
+
+async def tickets_json_by_order(
+    conn: AsyncConnection, order_ids: list[str], *, viewer_email_key: str | None = None,
+    viewer_is_org_member: bool = False,
+) -> dict[str, bytearray]:
+    """For each order id that has tickets: its ticket objects as JSON, comma-joined (the inside
+    of the `tickets` array), in ticket order. Must run inside a transaction (server-side cursor).
+    `code` is shown exactly as in order_with_tickets (may_see_code)."""
+    out: dict[str, bytearray] = {}
+    if not order_ids:
+        return out
+    async with conn.cursor(name=f"tix_{uuid.uuid4().hex}") as cur:
+        await cur.execute(_TICKETS_OF_ORDERS_SEQ, (list(order_ids),))
+        while True:
+            rows = await cur.fetchmany(TICKET_READ_BATCH)
+            if not rows:
+                break
+            for t in rows:
+                buf = out.get(t[1])  # TICKET_COLUMNS: order_id second
+                if buf is None:
+                    buf = out[t[1]] = bytearray()
+                else:
+                    buf += b","
+                buf += json_bytes(ticket_json(t, include_code=may_see_code(
+                    ticket_holder_key(t), viewer_email_key=viewer_email_key,
+                    viewer_is_org_member=viewer_is_org_member)))
+    return out
+
+
+async def order_with_tickets_bytes(
+    conn: AsyncConnection, order_row: tuple, *, viewer_email_key: str | None = None,
+    viewer_is_org_member: bool = False,
+) -> bytes:
+    """The JSON bytes of order_with_tickets' `{order, tickets}`, byte for byte, built without
+    holding the ticket rows (see above). Must run inside a transaction."""
+    order_id = order_row[0]
+    cur = await conn.execute(ITEMS_OF_ORDER, (order_id,))
+    order = order_json(order_row, await cur.fetchall())
+    tickets = await tickets_json_by_order(
+        conn, [order_id], viewer_email_key=viewer_email_key,
+        viewer_is_org_member=viewer_is_org_member)
+    body = bytearray(b'{"order":')
+    body += json_bytes(order)
+    body += b',"tickets":['
+    body += tickets.pop(order_id, b"")
+    body += b"]}"
+    return bytes(body)
 
 
 _INSERT_TICKET = """

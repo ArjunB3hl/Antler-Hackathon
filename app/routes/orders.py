@@ -43,6 +43,7 @@ from app.pricing import quote_unit
 from app.seats import hold_seats, label_key, resolve_seats, sell_seats
 from app.orders import (
     ORDER_COLUMNS, ORDER_COLUMNS_O, ORDER_KEYS, issue_tickets, order_with_tickets,
+    order_with_tickets_bytes,
 )
 from app.orgs import forbidden, not_found
 from app.routes.ledger import org_ledger
@@ -492,7 +493,7 @@ async def create_order(request: Request) -> Response:
     )
 
 
-async def get_order(request: Request) -> JSONResponse:
+async def get_order(request: Request) -> Response:
     user = await authenticate(request)
     order_id = request.path_params["order_id"]
     if not is_well_formed_id(order_id):
@@ -513,14 +514,15 @@ async def get_order(request: Request) -> JSONResponse:
                 # the same body as an unknown id.
                 await member_covering(conn, org_id, user, team_id)
                 # Organizer view: codes as before (owners and staff covering the event).
-                payload = await order_with_tickets(conn, order_row, viewer_is_org_member=True)
+                payload = await order_with_tickets_bytes(
+                    conn, order_row, viewer_is_org_member=True)
             else:
                 # Buyer view (Addendum B): every ticket of the order, `code` only on those the
                 # buyer still holds; a ticket passed on shows its new holder_email, no code.
-                payload = await order_with_tickets(
+                payload = await order_with_tickets_bytes(
                     conn, order_row, viewer_email_key=email_key(user["email"])
                 )
-    return JSONResponse(payload)
+    return Response(payload, 200, media_type="application/json")
 
 
 # --- pay ----------------------------------------------------------------------------------------

@@ -114,7 +114,7 @@ join. Scope: `me-orgs:{user_id}`.
   The event column list and the `cover_url` line of `event_json` are untouched (they belong to
   the door writer).
 
-## Members (piece 3: `app/routes/members.py`, migration `0010_members_seq`)
+## Members (piece 3: `app/routes/members.py`, migration `0015_members_seq`)
 
 - `GET /api/orgs/{orgId}/members` (member): `{user, role}` items, oldest membership first,
   paginated with scope `org-members:{org_id}`, read inside `member_snapshot`. `user` is
@@ -134,11 +134,12 @@ join. Scope: `me-orgs:{user_id}`.
   last-owner rule (409 `last_owner`), and only then the caller's re-read role (404 if removed,
   403 if demoted while waiting); then it writes. The caller's membership row is never taken
   `FOR SHARE` here, because two owners acting on each other would deadlock. Two owners
-  demoting or removing each other: exactly one succeeds and the other gets 409 `last_owner`,
-  as the spec names it. An owner may demote or remove themself while another owner remains.
-- `memberships.seq` (migration `0010_members_seq.sql`, the same number family as
-  `0010_public_event_list_index`; the two are independent) backs the cursor and is never
-  returned.
+  demoting or removing each other: exactly one succeeds. When the two requests overlap, the
+  other gets 409 `last_owner`. If the first has already committed before the second arrives,
+  the second caller is by then staff (403) or not a member (404), the same as in the
+  sequential case (confirmed by Fable: 404 -> 403 -> 409 order, no reordering). An owner may demote or remove themself while another owner remains.
+- `memberships.seq` (migration `0015_members_seq.sql`; safe to re-apply on a dev volume that
+  ran it under its earlier name `0010_members_seq`) backs the cursor and is never returned.
 
 ## Org-scoped reads in one snapshot (`app/org_reads.py`)
 

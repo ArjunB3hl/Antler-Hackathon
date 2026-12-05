@@ -37,10 +37,11 @@ from app.errors import ApiError
 from app.http import StrictBody, read_json_object
 from app.identity import email_key
 from app.txretry import with_deadlock_retry
-from app.inventory import expire_due_holds_for, expire_order
+from app.inventory import expire_due_holds_for, expire_order, release_order_holds
 from app.orders import ORDER_COLUMNS, issue_tickets, order_with_tickets
 from app.orgs import ANY_ROLE, forbidden, not_found, require_member
 from app.routes.ledger import org_ledger
+from app.routes.order_lists import my_orders, my_tickets, org_orders
 from app.validation import is_well_formed_id
 from app.webhooks.events import record_event
 
@@ -433,10 +434,57 @@ async def pay_order(request: Request) -> Response:
     )
 
 
+# --- cancel -------------------------------------------------------------------------------------
+
+_MARK_CANCELLED = f"""
+UPDATE orders SET status = 'cancelled' WHERE id = %s AND status = 'pending'
+RETURNING {ORDER_COLUMNS}
+"""
+
+
+async def _cancel(conn, order_id: str, event_id: str) -> Response:
+    """One transaction. Lock order: event FOR SHARE -> order -> ticket types (ascending id)."""
+    expired = False
+    async with conn.transaction():
+        await conn.execute(_LOCK_ORDER_EVENT, (event_id,))
+        cur = await conn.execute(_LOCK_ORDER, (order_id,))
+        order_row = await cur.fetchone()
+        status, expires_at = order_row[3], order_row[5]
+        if status != "pending":
+            raise _invalid_state()
+        cur = await conn.execute("SELECT clock_timestamp()")
+        (now,) = await cur.fetchone()
+        if expires_at <= now:
+            # Expire it and COMMIT that; the 409 is raised after the block.
+            await expire_order(conn, order_id)
+            expired = True
+        else:
+            cur = await conn.execute(_MARK_CANCELLED, (order_id,))
+            order_row = await cur.fetchone()
+            await release_order_holds(conn, order_id)  # ascending ticket-type id
+            payload = await order_with_tickets(conn, order_row)
+    if expired:
+        raise _invalid_state()
+    return JSONResponse({"order": payload["order"]})
+
+
+async def cancel_order(request: Request) -> Response:
+    """401 -> 404 -> 403 -> 409; any request body is ignored. Releases the hold at once."""
+    user = await authenticate(request)
+    order_id, _org_id, event_id = await load_own_order(request, user)
+    return await with_deadlock_retry(
+        request.app.state.pool, lambda conn: _cancel(conn, order_id, event_id)
+    )
+
+
 # Mounted under /api by app.routes (one `*ORDER_ROUTES,` line there).
 ORDER_ROUTES = [
     Route("/events/{event_id}/orders", create_order, methods=["POST"]),
     Route("/orders/{order_id}", get_order, methods=["GET"]),
     Route("/orders/{order_id}/pay", pay_order, methods=["POST"]),
+    Route("/orders/{order_id}/cancel", cancel_order, methods=["POST"]),
     Route("/orgs/{org_id}/ledger", org_ledger, methods=["GET"]),
+    Route("/orgs/{org_id}/orders", org_orders, methods=["GET"]),
+    Route("/me/orders", my_orders, methods=["GET"]),
+    Route("/me/tickets", my_tickets, methods=["GET"]),
 ]

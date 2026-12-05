@@ -18,7 +18,36 @@ from app.webhooks.events import EVENT_TYPES, build_event_body, record_event, wit
 def test_event_types_are_the_spec_list():
     assert EVENT_TYPES == (
         "order.paid", "order.refunded", "ticket.checked_in", "waitlist.promoted", "event.cancelled",
+        "ticket.transferred",  # Addendum B
     )
+
+
+def test_ticket_transferred_body_keeps_emails_and_drops_the_rotated_code():
+    ticket = {"id": "t1", "seat": "A-1", "transfer_count": 1, "code": "rotated-secret-code",
+              "holder_email": "new@example.test", "price_paid_cents": 1200, "fee_cents": 100}
+    data = {"ticket": ticket, "from_email": "old@example.test", "to_email": "new@example.test"}
+    body = build_event_body("e1", events.TICKET_TRANSFERRED, datetime.now(timezone.utc), data)
+    parsed = json.loads(body)
+    assert parsed["type"] == "ticket.transferred"
+    assert parsed["data"]["from_email"] == "old@example.test"
+    assert parsed["data"]["to_email"] == "new@example.test"
+    expected_ticket = {k: v for k, v in ticket.items() if k != "code"}
+    assert parsed["data"]["ticket"] == expected_ticket  # every other field kept, unchanged
+    code_present = "rotated-secret-code" in body or _has_code_key(parsed)
+    assert not code_present, "the rotated code must not be in the body"
+    assert data["ticket"]["code"] == "rotated-secret-code"  # the caller's dict is untouched
+
+
+def test_new_addendum_b_fields_pass_through_unchanged():
+    """Body building is field-agnostic: new order and ticket fields are kept as given."""
+    order = {"id": "o", "subtotal_cents": 2000, "discount_cents": 200, "fees_cents": 150,
+             "tax_cents": 234, "promo_code": "SPRING", "tickets": [
+                 {"id": "t", "code": "c", "price_paid_cents": 1800, "fee_cents": 150, "tax_cents": 234,
+                  "refunded_cents": 0, "seat": None, "transfer_count": 0}]}
+    parsed = json.loads(build_event_body("e", "order.paid", datetime.now(timezone.utc), {"order": order}))
+    expected = copy.deepcopy(order)
+    del expected["tickets"][0]["code"]
+    assert parsed["data"]["order"] == expected
 
 
 def _has_code_key(value) -> bool:

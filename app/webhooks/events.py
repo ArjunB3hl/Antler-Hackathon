@@ -36,14 +36,18 @@ ORDER_REFUNDED = "order.refunded"
 TICKET_CHECKED_IN = "ticket.checked_in"
 WAITLIST_PROMOTED = "waitlist.promoted"
 EVENT_CANCELLED = "event.cancelled"
+# Addendum B: data = {"ticket": <ticket>, "from_email": ..., "to_email": ...}. The ticket's
+# code (the rotated one) is stripped here like every other `code` key.
+TICKET_TRANSFERRED = "ticket.transferred"
 
-# The spec's event types, in the order the spec lists them.
+# The spec's event types, in the order the spec lists them, then Addendum B's.
 EVENT_TYPES: tuple[str, ...] = (
     ORDER_PAID,
     ORDER_REFUNDED,
     TICKET_CHECKED_IN,
     WAITLIST_PROMOTED,
     EVENT_CANCELLED,
+    TICKET_TRANSFERRED,
 )
 
 # Keys removed from `data` wherever they occur.

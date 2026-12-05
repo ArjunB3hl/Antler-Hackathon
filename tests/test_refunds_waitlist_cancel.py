@@ -189,3 +189,40 @@ def test_db_assisted_cancel_racing_refunds_with_a_waitlist(local_api, iteration)
     cancel_refunded = int(psql(
         f"SELECT count(*) FROM webhook_events WHERE org_id = '{checked(shop.org_id)}' AND type = 'order.refunded'"))
     assert cancel_refunded >= refund_rows
+
+
+def test_db_assisted_large_event_cancels_in_one_request(local_api):
+    """10,000 paid tickets in 5,000 orders, inserted in SQL; the cancel must finish and balance.
+
+    Heavy: run it through the host runner. The client waits up to 120 s; the elapsed time is
+    printed (no secrets) so it can be reported, but no timing is asserted.
+    """
+    import os
+    from tests.http_harness import LocalAPI
+    shop = new_shop(local_api)
+    tt = shop.ticket_type(10_000, price=100, max_per_order=2)
+    shop.publish()
+    buyer = register(local_api)
+    e, t, u, org = (checked(shop.event_id), checked(tt), checked(buyer.id), checked(shop.org_id))
+    psql(
+        "CREATE TEMP TABLE big AS SELECT gen_random_uuid()::text AS id FROM generate_series(1, 5000); "
+        f"INSERT INTO orders (id, user_id, event_id, status, total_cents, paid_at) "
+        f"SELECT id, '{u}', '{e}', 'paid', 200, now() FROM big; "
+        f"INSERT INTO order_items (order_id, ticket_type_id, quantity, unit_price_cents) "
+        f"SELECT id, '{t}', 2, 100 FROM big; "
+        "INSERT INTO tickets (id, order_id, event_id, ticket_type_id, holder_email, holder_email_key, "
+        "holder_name, code, price_cents) "
+        f"SELECT gen_random_uuid()::text, b.id, '{e}', '{t}', 'big@example.test', 'big@example.test', 'Big', "
+        "replace(gen_random_uuid()::text, '-', '') || replace(gen_random_uuid()::text, '-', ''), 100 "
+        "FROM big b CROSS JOIN generate_series(1, 2); "
+        "INSERT INTO ledger_entries (id, org_id, order_id, type, amount_cents) "
+        f"SELECT gen_random_uuid()::text, '{org}', id, 'payment', 200 FROM big; "
+        f"UPDATE ticket_types SET sold = 10000 WHERE id = '{t}'"
+    )
+    slow = LocalAPI(os.environ["APP_BASE_URL"], timeout=120)
+    reply = cancel(slow, shop)
+    print(f"large cancel: status={reply.status} elapsed_ms={reply.elapsed_ms:.0f}")
+    assert reply.status == 200
+    invariants(shop, [tt])
+    assert ledger(shop.org_id) == (1_000_000, 1_000_000, 5000)
+    assert webhook_events(shop.org_id, "order.refunded") == 5000

@@ -42,6 +42,44 @@ a price use `POST /api/orders/{id}/pay` when the stack has it, otherwise they ar
 in the database exactly as the pay route does (skipped without `GATEHOUSE_COMPOSE`).
 Checked-in tickets are made with a database update (the door area owns check-in).
 
-## Not built yet
+## Waitlist — `POST|DELETE /api/events/{eventId}/ticket-types/{ttId}/waitlist`, `GET .../waitlist/me`
 
-See the end of this file once pieces 2 and 3 land.
+Files: `app/waitlist.py` (release hook, positions), `app/routes/waitlist.py`,
+`app/migrations/0014_waitlist.sql` (`waitlist_entries`, UNIQUE (ticket_type_id, user_id)).
+
+- Unpublished/unknown event or a type of another event → 404 on all three (401 first).
+- Join: overdue holds on the type are expired first; then one transaction: event `FOR SHARE`,
+  ticket type `FOR NO KEY UPDATE`, clock read after the locks → 409 `sales_closed` (started),
+  409 `not_sold_out` (remaining > 0), 409 `already_on_waitlist`; → `201 {"position": n}`.
+- Position = number of entries of the type with seq ≤ the caller's (one statement).
+- Leave: same two locks, delete → 204, or 404 when not on the list.
+- `on_inventory_released(conn, ticket_type_id, units)`: called inside every releasing
+  transaction with the type row locked and counters already decremented, the event held
+  `FOR SHARE` by the caller; it never locks the event. If the event is published and not
+  started, for each released unit (capped at `remaining`) it deletes the first entry and
+  creates a `pending` order for 1 holding the unit (`held + 1`, `expires_at` =
+  clock_timestamp() + ORDER_HOLD_SECONDS), or for a 0-price type a `paid` order with its ticket
+  (`sold + 1`), and records `waitlist.promoted` `{"order", "ticket_type_id"}`.
+- Callers today: refunds. Order cancel and expiry are wired by the orders area (one call
+  after each `release_inventory` in `app/inventory.py`).
+
+## Event cancel — `POST /api/orgs/{orgId}/events/{eventId}/cancel` (owner)
+
+Files: `app/routes/event_cancel.py`, `app/event_cancel.py` (`cancel_event_cascade`).
+
+401 → membership 404 → event of this org 404 → owner 403 → one transaction: membership
+`FOR SHARE`, event `FOR NO KEY UPDATE`, already cancelled → 409 `event_cancelled`, then the
+cascade: lock the event's orders (ascending id) and ticket types (ascending id); then fresh
+set-based statements keyed by the event: void every non-void ticket (checked-in and
+complimentary included) returning per-order sums; `paid`/`partially_refunded` → `refunded`;
+one `refund` ledger entry per such order for the tickets voided now with amount > 0;
+`pending` → `cancelled`; `sold = held = 0` without the release hook; waitlist entries deleted;
+event `cancelled`; `order.refunded` per refunded order, then `event.cancelled`. Constant
+statement count except `record_event`, which runs once per refunded order.
+
+## Not built / open
+
+- Order cancel and expiry don't promote until the orders area adds the hook call.
+- `refund_idempotency_keys` (0014) is created but unused: it is ready if Arjun chooses
+  separate key namespaces for refunds.
+- Open decisions: see `docs/decisions/refunds-waitlist.md` (rows marked "open").

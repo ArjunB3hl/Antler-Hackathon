@@ -11,13 +11,14 @@ import logging
 from collections.abc import AsyncIterator
 
 from starlette.applications import Starlette
-from starlette.routing import Mount
+from starlette.routing import Mount, Router
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from app.config import load_settings
 from app.db import conninfo_for, create_pool
 from app.errors import EXCEPTION_HANDLERS
 from app.routes import api_routes
+from app.security import create_hash_limiter
 
 logging.basicConfig(
     level=logging.INFO,
@@ -34,6 +35,7 @@ async def lifespan(app: Starlette) -> AsyncIterator[None]:
     pool = create_pool(conninfo_for(SETTINGS.database))
     await pool.open(wait=False)
     app.state.pool = pool
+    app.state.hash_limiter = create_hash_limiter()
     try:
         yield
     finally:
@@ -76,11 +78,14 @@ class SecurityHeaders:
         await self.app(scope, receive, send_with_headers)
 
 
+# Slash redirects are off in both routers: `/api/me/`, `/api` and `/api/` answer
+# with the 404 envelope instead of a 307 to another path.
 _application = Starlette(
     debug=False,
-    routes=[Mount("/api", routes=api_routes)],
+    routes=[Mount("/api", app=Router(routes=api_routes, redirect_slashes=False))],
     exception_handlers=EXCEPTION_HANDLERS,
     lifespan=lifespan,
 )
+_application.router.redirect_slashes = False
 
 app: ASGIApp = SecurityHeaders(_application)

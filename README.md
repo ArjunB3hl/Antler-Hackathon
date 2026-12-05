@@ -2,11 +2,11 @@
 
 Gatehouse is the backend API for a multi-tenant event ticketing platform. Organizations publish events, attendees reserve and buy tickets, and staff check them in. The organizer’s [build spec](event/spec.md) is the source of truth. This checkout holds the official brief, the agent configuration, and the service: a Compose stack (Postgres plus the API) that implements the base spec, Addendum A (teams) and Addendum B (promo codes, transfers, seats, fees). See [Integration status](#integration-status) for what is built and what remains open.
 
-The [edited build chat](docs/build-chat.md) follows the team’s decisions through both addenda, including an independent retest, an order-list benchmark, and the refund webhook the host can observe.
+[My chat logs](docs/build-chat.md)
 
 ## How we built Gatehouse with T3 Code, Claude, and Neon
 
-T3 Code kept a persistent chat for each assignment. Arjun worked with Claude Fable 5.2 in the **Build First Working API Slice** thread. Fable read the spec and addenda, agreed on shared contracts such as database lock order and webhook payloads, and delegated to the writers. When two readings would change what a user saw, Arjun chose the behavior. For example, he decided that an automatic refund on event cancellation should deliver the same `{refund, order}` payload as a direct refund. [Build chat](docs/build-chat.md) · [Decision register](DECISIONS.md)
+I worked with Claude Fable 5.2 in T3 Code. Each writer had a separate chat. Fable split up the work and helped the writers agree on details their features shared. When the spec could mean two things, I chose the behavior. For example, I chose to send the same refund and order details whether someone requested a refund or cancelled the whole event. [Decision register](DECISIONS.md)
 
 | Role | What it did during the hackathon |
 | --- | --- |

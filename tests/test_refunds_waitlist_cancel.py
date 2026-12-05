@@ -184,11 +184,46 @@ def test_db_assisted_cancel_racing_refunds_with_a_waitlist(local_api, iteration)
     for r in replies:
         assert r.status in (200, 201, 409), r.status
     invariants(shop, [tt, free_tt])
-    # Every order.refunded event belongs to a distinct transition: no order refunded twice by the cancel.
-    refund_rows = int(psql(f"SELECT count(*) FROM refunds WHERE org_id = '{checked(shop.org_id)}'"))
-    cancel_refunded = int(psql(
-        f"SELECT count(*) FROM webhook_events WHERE org_id = '{checked(shop.org_id)}' AND type = 'order.refunded'"))
-    assert cancel_refunded >= refund_rows
+    assert_no_duplicate_refund_events(shop)
+
+
+def assert_no_duplicate_refund_events(shop) -> None:
+    """One order.refunded per refund row, and at most one cancel-origin event (no `refund` key) per order."""
+    org = checked(shop.org_id)
+    refund_events = int(psql(
+        f"SELECT count(*) FROM webhook_events WHERE org_id = '{org}' AND type = 'order.refunded' "
+        "AND body::jsonb -> 'data' ? 'refund'"))
+    assert refund_events == int(psql(f"SELECT count(*) FROM refunds WHERE org_id = '{org}'"))
+    worst = psql(
+        "SELECT coalesce(max(n), 0) FROM (SELECT count(*) AS n FROM webhook_events "
+        f"WHERE org_id = '{org}' AND type = 'order.refunded' AND NOT (body::jsonb -> 'data' ? 'refund') "
+        "GROUP BY body::jsonb -> 'data' -> 'order' ->> 'id') x")
+    assert int(worst) <= 1
+
+
+def test_db_assisted_cancel_after_promotions(local_api):
+    """Refunds promote one priced (pending) and one free (paid) waiter; the cancel then clears both."""
+    shop = new_shop(local_api)
+    priced = shop.ticket_type(1, price=800)
+    free = shop.ticket_type(1, price=0)
+    shop.publish()
+    a = paid_order(local_api, register(local_api), shop.event_id, [line(priced)])
+    b = paid_order(local_api, register(local_api), shop.event_id, [line(free)])
+    for kind in (priced, free):
+        reply = local_api.send(Request("POST", f"/api/events/{shop.event_id}/ticket-types/{kind}/waitlist",
+                                       headers=register(local_api).auth()))
+        assert reply.status == 201
+    assert refund(local_api, shop, a["order"]["id"], tids(a)).status == 201
+    assert refund(local_api, shop, b["order"]["id"], tids(b)).status == 201
+    assert counters(priced) == (0, 1) and counters(free) == (1, 0)
+    assert webhook_events(shop.org_id, "waitlist.promoted") == 2
+    assert cancel(local_api, shop).status == 200
+    invariants(shop, [priced, free])
+    e = checked(shop.event_id)
+    assert psql(f"SELECT count(*) FROM orders WHERE event_id = '{e}' AND status = 'cancelled'") == "1"
+    # The promoted free order is refunded by the cancel without a ledger entry (0 amount).
+    assert ledger(shop.org_id) == (800, 800, 2)
+    assert_no_duplicate_refund_events(shop)
 
 
 def test_db_assisted_large_event_cancels_in_one_request(local_api):

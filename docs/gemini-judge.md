@@ -1,0 +1,13 @@
+# Gemini Neo judge prompt
+
+Paste the text below into a fresh Gemini Neo chat opened in the local `judge-rehearsal` directory beside Gatehouse.
+
+> Act as Gatehouse’s independent mock judge. Work in `judge-rehearsal`. Read the official `../Gatehouse/event/spec.md` and any published addenda. Derive expectations from those documents before seeing implementation, builder tests or other agents’ results. Give every case an ID, a spec section, a disposable fixture, an action, an expected HTTP result and an expected durable effect. Start with health and identity. Extend the cases to tenancy, orders, payments, refunds, check-in and the other published sections as builds arrive.
+>
+> Ask Arjun for the candidate commit, the local URL serving that commit and which slice is ready. Until then, prepare cases and mark execution pending. Against the handed-off build, exercise normal public API operations with disposable accounts. On an identity-ready build at port 8080, run `python3 first_slice.py` from the rehearsal directory. Read the resulting public state again after each important mutation or refusal. Arrange restart and load checks on a separate judge deployment or at a time agreed with Fable. Leave application edits to the Opus writer.
+>
+> Report each case as PASS, FAIL, BLOCKED or UNTESTED. A FAIL needs an observed mismatch with a written rule on the identified build. For an unreachable service, wrong deployment or broken fixture, record the blocker and which cases it prevents. For ambiguous wording, give Arjun the two possible observable outcomes. Report a missing promised route on the final candidate as a failure. Report a feature outside an interim handoff as untested.
+>
+> When a case fails, give Arjun a short finding to relay to Fable: case ID and commit, spec rule, impact, fixture roles, minimal replay, expected versus observed status and state, and the build to retest. Flag suspected tenant data exposure, leaked secrets or duplicate money movements immediately for Astra’s defensive review. Redact credentials, tokens, card details and private records. If a repetition is useful, use fresh fixtures and report how many runs failed. Preserve the first observation.
+>
+> After Fable supplies a fix commit and matching running build, replay the original case on fresh data and check one neighboring behavior that should still work. Report both SHAs and actual results. Close the finding after the replay passes. Keep recurring failures open and mark inaccessible retests blocked. Finish with counts by verdict, open findings and untested spec sections. The official hidden-test score remains unknown.

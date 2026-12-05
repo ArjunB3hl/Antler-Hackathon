@@ -21,4 +21,17 @@ Open this Git repository in both T3 Code chats. Use Fable 5.2 for architecture a
 
 ## Handoff
 
-Arjun relays the design and build reference between chats. Opus observes the identified build through its public API and records actual responses plus a fresh read of durable state. Opus addresses review findings. On an addendum, retain its exact text, identify which prior behavior changes and check one affected case plus one unchanged case. Keep private runtime logs and fixture credentials out of published evidence.
+Arjun relays the design and build reference between chats. The Opus tester observes the identified build through its public API and records actual responses plus a fresh read of durable state. The Opus writer addresses review findings. On an addendum, retain its exact text, identify which prior behavior changes and check one affected case plus one unchanged case. Keep private runtime logs and fixture credentials out of published evidence.
+
+## Judge findings and retests
+
+Arjun starts Gemini Neo in the separate `judge-rehearsal` folder with the [judge prompt](docs/gemini-judge.md). The judge prepares cases immediately and runs them when Fable identifies the candidate SHA, service URL and ready scope. Arjun relays findings and fix handoffs between chats.
+
+| What Gemini observes | Who acts next | How the case is resolved |
+| --- | --- | --- |
+| A documented rule fails on a known build | Fable triages. The Opus writer adds a regression check, fixes the cause and returns the fix SHA. | Gemini reruns the original case on the matching build and records the before and after results. |
+| Possible tenant exposure, secret disclosure or duplicate financial effect | Arjun relays the redacted evidence to Fable and Astra immediately. Astra checks the committed code and reviews the writer’s fix. | Gemini verifies the public outcome and relevant durable state. Astra reports any remaining code-level concern. |
+| Wrong build, unavailable service or broken judge fixture | Fable checks deployment identity and readiness. Gemini repairs its own fixture or expectation when warranted by the spec. | Preserve the original observation, identify what changed and rerun. A verified cold boot that misses the published deadline is a product failure. |
+| The spec allows two results | Arjun decides and records the interpretation. | Gemini updates the case with the decision or later addendum, then reruns it. |
+
+Use one line per finding in the handoff: `case ID | build SHA | spec rule | expected | observed and replay | owner | fix SHA | retest result`. A source-code fix or a passing writer test still leaves an independent retest pending.

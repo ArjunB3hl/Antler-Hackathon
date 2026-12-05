@@ -23,3 +23,9 @@ The assigned writer owns app code, migrations, committed tests and accompanying 
 Opus predicts the result before seeing design notes, implementation or builder tests. On the identified build, Opus uses the running app and reports the expected result, observed state and replay steps to Fable. Arjun signs off or sends the evidence to Fable for a fix.
 
 At the twist, identify a changed outcome and an earlier behavior that still applies. At submission, check the exact public-facing instructions from a clean clone with `docker compose up`. Preserve both session logs with sensitive values redacted.
+
+## When a judge finds an issue
+
+Gemini Neo reports independent public-API observations to Arjun for relay to Fable. Fable tracks each finding by case ID and candidate commit. Confirm the running build and the cited spec rule first. Route a product mismatch to the Opus writer for a regression test and fix. Route suspected security or money-integrity findings to Astra for read-only review as well. Send environment or fixture failures to the owner of the failing setup. Arjun settles ambiguous rules in `DECISIONS.md`.
+
+Fable hands Gemini the fix SHA and matching service URL. Gemini reruns the original case with fresh fixtures and checks an adjacent behavior. Keep the finding open until the independent retest passes, and record both commits and the evidence. See the [judge handoff](HARNESS.md#judge-findings-and-retests).

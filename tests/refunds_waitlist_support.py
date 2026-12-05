@@ -294,3 +294,23 @@ def team_event(api, shop: Shop, team_id: str | None, quantity: int = 10, price: 
     reply = api.send(Request("POST", f"/api/orgs/{shop.org_id}/events/{event_id}/publish", headers=shop.owner.auth()))
     assert reply.status == 200
     return event_id, tt
+
+
+# --- Addendum B: durable refunded_cents ------------------------------------------------------
+
+
+def assert_refunds_match_ledger(org_id: str) -> int:
+    """sum(tickets.refunded_cents over void tickets) == sum(refund ledger entries), for one org.
+
+    Returns the common total. Both sides are read in ONE statement (one snapshot).
+    """
+    o = checked(org_id)
+    out = psql(
+        "SELECT (SELECT coalesce(sum(t.refunded_cents), 0) FROM tickets t JOIN events e "
+        f"ON e.id = t.event_id WHERE e.org_id = '{o}' AND t.status = 'void'), "
+        "(SELECT coalesce(sum(amount_cents), 0) FROM ledger_entries "
+        f"WHERE org_id = '{o}' AND type = 'refund')"
+    )
+    tickets, entries = (int(x) for x in out.split("|"))
+    assert tickets == entries, (tickets, entries)
+    return tickets

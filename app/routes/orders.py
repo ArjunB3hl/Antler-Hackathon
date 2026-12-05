@@ -38,8 +38,9 @@ from app.http import StrictBody, read_json_object
 from app.identity import email_key
 from app.txretry import with_deadlock_retry
 from app.inventory import expire_due_holds_for, expire_order, release_order_holds
-from app.orders import ORDER_COLUMNS, issue_tickets, order_with_tickets
-from app.orgs import ANY_ROLE, forbidden, not_found, require_member
+from app.order_scope import member_covering
+from app.orders import ORDER_COLUMNS, ORDER_COLUMNS_O, issue_tickets, order_with_tickets
+from app.orgs import forbidden, not_found
 from app.routes.ledger import org_ledger
 from app.routes.order_lists import my_orders, my_tickets, org_orders
 from app.validation import is_well_formed_id
@@ -103,8 +104,8 @@ _INSERT_ITEM = (
     "VALUES (%s, %s, %s, %s)"
 )
 _SELECT_ORDER_FOR_VIEW = f"""
-SELECT {ORDER_COLUMNS}, (SELECT org_id FROM events e WHERE e.id = o.event_id)
-FROM orders o WHERE id = %s
+SELECT {ORDER_COLUMNS_O}, e.org_id, e.team_id
+FROM orders o JOIN events e ON e.id = o.event_id WHERE o.id = %s
 """
 
 
@@ -302,10 +303,12 @@ async def get_order(request: Request) -> JSONResponse:
             row = await cur.fetchone()
             if row is None:
                 raise not_found()
-            order_row, org_id = row[:-1], row[-1]
+            order_row, org_id, team_id = row[:-2], row[-2], row[-1]
             if order_row[1] != user["id"]:
-                # Not the buyer: owners and staff of the event's org may view; anyone else 404.
-                await require_member(conn, org_id, user, ANY_ROLE)
+                # Not the buyer (the buyer always reads their own order, addendum rule 9):
+                # an org member who covers the order's event may view; anyone else 404,
+                # the same body as an unknown id.
+                await member_covering(conn, org_id, user, team_id)
             payload = await order_with_tickets(conn, order_row)
     return JSONResponse(payload)
 
@@ -327,8 +330,8 @@ def _invalid_state() -> ApiError:
 
 
 _ORDER_OWNERSHIP = (
-    "SELECT o.user_id, e.org_id, o.event_id FROM orders o JOIN events e ON e.id = o.event_id "
-    "WHERE o.id = %s"
+    "SELECT o.user_id, e.org_id, o.event_id, e.team_id FROM orders o "
+    "JOIN events e ON e.id = o.event_id WHERE o.id = %s"
 )
 _LOCK_ORDER_EVENT = "SELECT 1 FROM events WHERE id = %s FOR SHARE"
 _LOCK_ORDER = f"SELECT {ORDER_COLUMNS} FROM orders WHERE id = %s FOR NO KEY UPDATE"
@@ -351,23 +354,26 @@ _INSERT_LEDGER = (
 async def load_own_order(request: Request, user) -> tuple[str, str, str]:
     """Pay and cancel: (order_id, org_id, event_id) when the caller is the buyer.
 
-    An order's event and the event's org never change, so a plain read is enough here.
-
-    Unknown or malformed id, or a caller who is neither the buyer nor an owner or staff of
-    the event's org -> 404; an owner or staff member who is not the buyer -> 403.
+    The buyer always passes (addendum rule 9: teams never affect a buyer's own order).
+    Unknown or malformed id, or a caller who is neither the buyer nor an org member who
+    covers the order's event -> 404 (the same body); a covering owner or staff member who is
+    not the buyer -> 403. A non-buyer never writes, so this read-only snapshot is the whole
+    check: membership, the event's team and the team scope come from one instant.
     """
     order_id = request.path_params["order_id"]
     if not is_well_formed_id(order_id):
         raise not_found()
     async with request.app.state.pool.connection() as conn:
-        cur = await conn.execute(_ORDER_OWNERSHIP, (order_id,))
-        row = await cur.fetchone()
-        if row is None:
-            raise not_found()
-        buyer_id, org_id, event_id = row
-        if buyer_id != user["id"]:
-            await require_member(conn, org_id, user, ANY_ROLE)
-            raise forbidden()
+        async with conn.transaction():
+            await conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+            cur = await conn.execute(_ORDER_OWNERSHIP, (order_id,))
+            row = await cur.fetchone()
+            if row is None:
+                raise not_found()
+            buyer_id, org_id, event_id, team_id = row
+            if buyer_id != user["id"]:
+                await member_covering(conn, org_id, user, team_id)
+                raise forbidden()
     return order_id, org_id, event_id
 
 
@@ -413,7 +419,8 @@ async def _pay(conn, order_id: str, org_id: str, event_id: str, user, succeed: b
             payload = await order_with_tickets(conn, order_row)
             # The webhook event exists exactly when the payment commits (same transaction).
             await record_event(
-                conn, org_id=org_id, event_type="order.paid", data={"order": payload["order"]}
+                conn, org_id=org_id, event_type="order.paid", data={"order": payload["order"]},
+                ticketing_event_id=event_id,  # recipients: owners' webhooks + leads of this event
             )
     if expired:
         raise _invalid_state()

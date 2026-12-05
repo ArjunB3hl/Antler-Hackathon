@@ -2,6 +2,8 @@
 
 Gatehouse is the backend API for a multi-tenant event ticketing platform. Organizations publish events, attendees reserve and buy tickets, and staff check them in. The organizer’s [build spec](event/spec.md) is the source of truth. This checkout starts with the official brief, agent configuration and reusable HTTP tests. The service and its Compose deployment are pending implementation.
 
+**Start here in T3 Code.** Open this repository, choose Claude Fable 5.2 at high effort, and paste the [Fable kickoff prompt](HARNESS.md#fable-kickoff-prompt). The first handoff is a running API with a persistent user that survives a Compose restart.
+
 ## Runtime contract
 
 From a fresh clone, `docker compose up` must bring up all dependencies and serve `GET http://localhost:8080/api/health` with HTTP 200 and `{"status":"ok"}` within 60 seconds. Keep data through `docker compose restart` and support a clean reset with `docker compose down -v` followed by `up`. Set the specified Compose defaults for `ORDER_HOLD_SECONDS` (600), `WEBHOOK_RETRY_BASE_SECONDS` (2) and `WEBHOOK_ALLOWED_HOSTS` (empty).

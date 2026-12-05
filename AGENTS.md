@@ -1,5 +1,11 @@
 # Shared working agreement
 
+## Local Docker preflight
+
+On December 5, 2026, Docker Engine 28.0.4 responded on the `desktop-linux` context (linux/arm64), and `docker compose ls` succeeded from this checkout. To recheck, run `docker version` and confirm it shows a Server section. A sandbox socket-permission error calls for the host’s normal Docker access prompt. Once the Compose file exists, verify Gatehouse readiness separately with `docker compose up` and `GET http://localhost:8080/api/health` within 60 seconds.
+
+## Agent roles
+
 Fable leads architecture in the Claude chat. From the selected rule, propose the smallest design that satisfies it. Name the public entry point, the owner of the authoritative state, and what must succeed or fail together. Give Astra one design note with the rule ID, chosen boundary and a trade-off. At the twist, update only the decisions the amendment affects.
 
 Astra leads defensive security review in the Codex chat. Review Fable’s proposed boundary and the resulting patch. Trace who may act on which resource, where the server enforces that rule, and which durable effects a rejected or repeated action may produce. Apply the payment-review skill when money or credits are involved. Return findings against the exact commit with code or test evidence, any gaps, and a remediation for each finding.

@@ -13,7 +13,7 @@ Open this Git repository in both T3 Code chats. Use Fable 5.2 for architecture a
 
 ## Fable kickoff prompt
 
-> Read event/spec.md, any published addenda and DECISIONS.md. Start with the first slice in README.md. Name the durable owner of the data and which writes must commit together. Give the Haiku writer a bounded task with an observable acceptance condition. Separately give Opus only the original rule and Arjun’s settled decisions. Collect its prediction before giving it the build or writer’s results.
+> Read AGENTS.md, event/spec.md, any published addenda, and DECISIONS.md. Start building Gatehouse locally. Design the smallest persistent API, then give the named Haiku `writer` the first slice: Compose startup, health, registration and authenticated `GET /api/me`. Have the named Opus `tester` predict the public results from the spec before seeing Haiku’s work. Run `docker compose up` and time readiness. Verify HTTP 200 with `{"status":"ok"}` at `/api/health` within 60 seconds, registration returns 201, and the registered user can still call `/api/me` with the same token after `docker compose restart`. Keep credentials out of the evidence. Return the local commit, elapsed startup time, observed results and one handoff for Astra’s security review. Keep all work local.
 
 ## Astra kickoff prompt
 

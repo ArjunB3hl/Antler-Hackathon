@@ -121,3 +121,25 @@ def test_more_seat_labels_than_a_type_can_have_are_a_400_and_change_nothing(loca
         "POST", f"/api/events/{shop.event_id}/orders",
         {"items": [{"ticket_type_id": tt, "seats": ["a1"]}]}, buyer.auth("audit-15b")))
     assert ok.status == 201
+
+
+def test_resolve_seats_binds_the_baskets_keys_without_renormalizing_them():
+    """Security audit 15: the Basket's keys (normalized, sorted, distinct) are bound as they are."""
+    import asyncio
+
+    from app.seats import resolve_seats
+
+    class Conn:
+        bound = None
+
+        async def execute(self, _sql, params):
+            Conn.bound = params
+
+            class Cur:
+                async def fetchall(self):
+                    return []
+            return Cur()
+
+    keys = ["a1", "b2", "étage-1"]
+    assert asyncio.run(resolve_seats(Conn(), "tt", keys)) == []
+    assert Conn.bound == ("tt", keys) and Conn.bound[1] is keys

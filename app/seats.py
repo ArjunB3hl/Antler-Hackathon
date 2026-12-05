@@ -44,12 +44,13 @@ def label_key(label: str) -> str:
 
 
 async def resolve_seats(conn: AsyncConnection, ticket_type_id: str,
-                        labels: list[str]) -> list[tuple[str, str, str]]:
-    """(seat_id, label, status) for each label of this type that exists, in seat order.
+                        keys: list[str]) -> list[tuple[str, str, str]]:
+    """(seat_id, label, status) for each seat of this type whose label_key is in `keys`, in
+    seat order. `keys` are already label keys, distinct (checkout's Basket normalizes, sorts
+    and refuses repeats before this runs), so they are bound as they are.
 
-    Fewer rows than distinct labels means an unknown label: the caller answers 400.
+    Fewer rows than keys means an unknown label: the caller answers 400.
     """
-    keys = sorted({label_key(label) for label in labels})
     cur = await conn.execute(_RESOLVE, (ticket_type_id, keys))
     return [tuple(row) for row in await cur.fetchall()]
 

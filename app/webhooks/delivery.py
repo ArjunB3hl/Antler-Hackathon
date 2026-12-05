@@ -45,7 +45,7 @@ import socket
 import ssl
 import threading
 import time
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Any
@@ -224,8 +224,9 @@ WITH cand AS (
 ),
 ranked AS (
     SELECT id, next_attempt_at,
-           row_number() OVER (PARTITION BY org_id ORDER BY next_attempt_at, id) AS turn
-    FROM cand
+           row_number() OVER (PARTITION BY org_id ORDER BY next_attempt_at, id)
+             + coalesce(n, 0) AS turn
+    FROM cand LEFT JOIN unnest(%s::text[], %s::int[]) AS f (org_id, n) USING (org_id)
 ),
 due AS (
     SELECT id FROM ranked WHERE turn <= %s ORDER BY turn, next_attempt_at, id LIMIT %s
@@ -283,16 +284,35 @@ def outcome_for(status_code: int | None, attempt: int, base: float) -> tuple[str
     return "pending", retry_delay_seconds(attempt, base)
 
 
-async def claim_due(pool: Any, limit: int, busy_orgs: Sequence[str] = ()) -> list[Claim]:
+async def claim_due(pool: Any, limit: int, busy_orgs: Sequence[str] = (),
+                    in_flight: Mapping[str, int] | None = None) -> list[Claim]:
     """Lease up to `limit` due deliveries, skipping the organizations in `busy_orgs` and
     letting the others take turns (see _CLAIM)."""
-    per_org = min(limit, PER_ORG_IN_FLIGHT)
     async with pool.connection(timeout=POOL_WAIT_SECONDS) as conn:
         async with conn.transaction():
-            cur = await conn.execute(
-                _CLAIM, (list(busy_orgs), limit * CLAIM_WINDOW_FACTOR, per_org, limit))
-            rows = await cur.fetchall()
+            return await claim_on(conn, limit, busy_orgs, in_flight)
+
+
+async def claim_on(conn: Any, limit: int, busy_orgs: Sequence[str] = (),
+                   in_flight: Mapping[str, int] | None = None) -> list[Claim]:
+    """The claim statement on an open transaction. An organization already sending `n`
+    deliveries in this worker (`in_flight`) gets at most PER_ORG_IN_FLIGHT - n more, so one
+    organization never holds more than PER_ORG_IN_FLIGHT slots across claims."""
+    per_org = min(limit, PER_ORG_IN_FLIGHT)
+    counts = {org: n for org, n in (in_flight or {}).items() if org and n > 0}
+    cur = await conn.execute(
+        _CLAIM, (list(busy_orgs), limit * CLAIM_WINDOW_FACTOR, list(counts), list(counts.values()),
+                 per_org, limit))
+    rows = await cur.fetchall()
     return [Claim(*row) for row in rows]
+
+
+def in_flight_counts(in_flight_orgs: Iterable[str]) -> dict[str, int]:
+    counts: dict[str, int] = {}
+    for org_id in in_flight_orgs:
+        if org_id:
+            counts[org_id] = counts.get(org_id, 0) + 1
+    return counts
 
 
 def busy_organizations(in_flight_orgs: Iterable[str]) -> list[str]:
@@ -379,7 +399,8 @@ async def run_forever(pool_factory: Callable[[], Any]) -> None:
                     await pool.open(wait=False)
                 free = MAX_IN_FLIGHT - len(in_flight)
                 busy = busy_organizations(org_of.values())
-                claims = await claim_due(pool, free, busy) if free > 0 else []
+                counts = in_flight_counts(org_of.values())
+                claims = await claim_due(pool, free, busy, counts) if free > 0 else []
                 for claim in claims:
                     task = asyncio.create_task(_process_logged(pool, claim))
                     in_flight.add(task)

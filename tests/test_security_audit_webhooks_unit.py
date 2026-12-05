@@ -23,7 +23,8 @@ def test_the_claim_skips_busy_organizations_and_takes_turns():
     assert "w.org_id <> ALL (%s)" in sql
     assert "PARTITION BY org_id" in sql and "ORDER BY turn, next_attempt_at" in sql
     assert "FOR NO KEY UPDATE OF d SKIP LOCKED" in sql
-    assert sql.count("%s") == 4   # busy orgs, candidate window, per-org share, limit
+    # busy orgs, candidate window, in-flight orgs and counts, per-org share, limit
+    assert sql.count("%s") == 6
 
 
 def test_delivery_lookups_are_refused_once_every_lookup_slot_is_taken(monkeypatch):

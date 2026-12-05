@@ -4,13 +4,30 @@ Gatehouse is the backend API for a multi-tenant event ticketing platform. Organi
 
 The [edited build chat](docs/build-chat.md) follows the team’s decisions through both addenda, including an independent retest, an order-list benchmark, and the refund webhook the host can observe.
 
+## How we built Gatehouse with T3 Code, Claude, and Neon
+
+T3 Code kept a persistent chat for each assignment. Arjun worked with Claude Fable 5.2 in the **Build First Working API Slice** thread. Fable read the spec and addenda, agreed on shared contracts such as database lock order and webhook payloads, and delegated to the writers. When two readings would change what a user saw, Arjun chose the behavior. For example, he decided that an automatic refund on event cancellation should deliver the same `{refund, order}` payload as a direct refund. [Build chat](docs/build-chat.md) · [Decision register](DECISIONS.md)
+
+| Role | What it did during the hackathon |
+| --- | --- |
+| Claude Haiku and the independent Opus tester | Haiku delivered Compose boot and health in `34f984f`. Opus took over implementation. In a separate thread, the tester predicted the identity results from the spec before inspecting the build, then checked the running API. |
+| Five Claude Opus 5.5 High writers in T3 | Identity/Events owned accounts, teams and event configuration. Orders owned checkout, payments and ledger reads. Door owned check-in, attendees and transfers. Refunds/Waitlist owned releases and promotion. Webhooks owned notification delivery. Each writer had its own Git worktree, Compose project and port, so one writer could reset fixtures while the others continued. |
+| Opus integrator in T3 | Each writer returned a commit and focused test results to Fable. Fable grouped compatible commits for the integrator, which merged them onto `integration`, rebuilt the shared candidate on port 18090, and ran one full suite at a time. |
+| Codex and Gemini Neon High in Antigravity | Codex Astra handled the early read-only security reviews. Hydrogen finished the outstanding reviews, then Neon took over. Later, Arjun moved Antigravity runs to the Velocity cluster. Fable supplied a commit and review scope, Arjun approved the run, and Codex relayed the assignment and results. Neon acted as our independent mock judge and defensive reviewer. |
+
+**How verification worked.** The mock judge derived cases from the spec before looking at builder tests. A report identified the candidate commit, the request, the expected and observed response, and a fresh read of the affected state. Fable routed a confirmed defect to the writer who owned that feature. An independent tester reran the failing case against the fix. For the final candidate, Fable also assigned three separate checks covering public API acceptance, a read-only security review, and clean-clone startup with the README instructions. [Judge prompt](docs/gemini-judge.md) · [Findings and retests](HARNESS.md#judge-findings-and-retests)
+
+**One handoff in practice.** On Velocity, 50 concurrent clients exposed a slow organization order list at 598.484 ms p95. The Orders writer changed the query. An independent Velocity run on `cd33cbe` recorded 500 successful responses and 68.325 ms p95 for that route. [Benchmark setup and results](#performance)
+
+The repository contains the [shared agent instructions](AGENTS.md), [Claude writer and tester definitions](.claude/agents/), [Codex configuration](.codex/config.toml), [reusable skills](.agents/skills/), and [handoff procedure](HARNESS.md#handoff).
+
 ## How Gatehouse handles a booking
 
 A request to `http://localhost:8080/api` reaches one of four stateless Starlette workers. Each worker uses its own connection pool to the same PostgreSQL database. For organizer routes the server checks the caller’s organization, role, and team scope. For buyer routes it checks the caller’s relationship to the order or ticket. [Runtime contract](#runtime-contract) · [Route handlers](app/routes/) · [Team rules](event/addendum-a-teams.md)
 
 At checkout, PostgreSQL commits the order and its lines together with the inventory holds, any seat and promo reservations, the per-ticket price snapshot, and the successful idempotency result. If a requested seat is taken, the transaction leaves the rest of the basket available. A retry with the same buyer, key, and equivalent basket receives the original order. Payment uses the stored total. When a payment generates a webhook, Gatehouse records the notification in the payment transaction. A worker delivers it after commit and can retry if the receiver is unavailable. [Checkout design](docs/as-built/orders-addendum-b.md) · [Webhook delivery](docs/as-built/webhooks.md)
 
-## How the test and agent harness works
+## How the HTTP test harness works
 
 The pytest harness sends HTTP requests to a running API. Its two-client helper opens separate connections and releases both callers together. Tests check each response and then read the resulting state through the API. For example, two buyers request seat `A1` with different idempotency keys. The test expects one `201` and one `409 seat_unavailable`, then reads the seat map and remaining inventory. Only `A1` should be held, and the other two seats should still be available. [HTTP helpers](docs/test-harness.md) · [Seat race test](tests/test_orders_addendum_b.py)
 
@@ -22,8 +39,6 @@ python3 -m venv .venv
 APP_BASE_URL=http://127.0.0.1:8080 .venv/bin/python -m pytest -q \
   tests/test_orders_addendum_b.py::test_two_buyers_racing_for_the_same_seat_one_wins_one_gets_seat_unavailable
 ```
-
-Fable coordinates the writers. An independent tester derives expected behavior from the spec and checks a named commit against its running API. When a result differs, the tester reports the request, expected response, actual response, and a fresh read of the affected state. The writer adds a regression and fixes the defect. The tester repeats the original case with fresh fixtures before closing it. Arjun settles ambiguities that change an observable result. [Agent handoff](HARNESS.md#handoff) · [Finding and retest workflow](HARNESS.md#judge-findings-and-retests) · [Decision register](DECISIONS.md)
 
 ## Integration status
 

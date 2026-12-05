@@ -3,8 +3,8 @@
 Run as: python -m app.serve (uvicorn with Gatehouse's logging configuration).
 Migrations are applied first by `python -m app.migrate` (see the Dockerfile).
 
-Outermost first, every HTTP request passes through: AccessLog (one sanitized
-access line), ContainUnhandled (an exception is logged once, never re-raised to
+Outermost first, every HTTP request passes through: AccessLog (resolves the route
+template once, then writes one sanitized access line), ContainUnhandled (an exception is logged once, never re-raised to
 uvicorn), SecurityHeaders, then Starlette with its routes and error handlers.
 """
 
@@ -13,16 +13,17 @@ from __future__ import annotations
 import contextlib
 import logging
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Sequence
 
 from starlette.applications import Starlette
-from starlette.routing import Mount, Router
+from starlette.routing import BaseRoute, Mount, Router
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from app.config import load_settings
 from app.db import conninfo_for, create_pool
 from app.errors import EXCEPTION_HANDLERS, error_response
-from app.logging_setup import access_line, new_error_id, safe_method, safe_path
+from app.logging_setup import access_line, new_error_id, safe_method
+from app.route_labels import SCOPE_KEY, resolve_route_template, route_label
 from app.routes import api_routes
 from app.security import create_hash_limiter
 
@@ -116,7 +117,7 @@ class ContainUnhandled:
             error_log.error(
                 "unhandled error on %s %s",
                 safe_method(scope.get("method", "")),
-                safe_path(scope.get("path", "")),
+                route_label(scope),
                 exc_info=exc,
                 extra={"error_id": new_error_id()},
             )
@@ -125,15 +126,22 @@ class ContainUnhandled:
 
 
 class AccessLog:
-    """One access line per request: method, path without query string, status, duration."""
+    """One access line per request: method, route template or <unmatched>, status, duration.
 
-    def __init__(self, app: ASGIApp) -> None:
+    The template is resolved here, once, from the application's own route table
+    (app.route_labels) and stored in the scope, so the error handlers of the same
+    request log the same label. The path as sent is never logged.
+    """
+
+    def __init__(self, app: ASGIApp, routes: Sequence[BaseRoute]) -> None:
         self.app = app
+        self.routes = routes
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http":
             await self.app(scope, receive, send)
             return
+        scope[SCOPE_KEY] = resolve_route_template(self.routes, scope)
         started_at = time.perf_counter()
         status: int | None = None
 
@@ -150,7 +158,7 @@ class AccessLog:
                 "%s",
                 access_line(
                     scope.get("method", ""),
-                    scope.get("path", ""),
+                    route_label(scope),
                     status,
                     (time.perf_counter() - started_at) * 1000,
                 ),
@@ -165,4 +173,6 @@ _application = Starlette(
 )
 _application.router.redirect_slashes = False
 
-app: ASGIApp = AccessLog(ContainUnhandled(SecurityHeaders(_application)))
+app: ASGIApp = AccessLog(
+    ContainUnhandled(SecurityHeaders(_application)), routes=_application.router.routes
+)

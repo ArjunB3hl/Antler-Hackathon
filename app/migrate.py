@@ -17,6 +17,7 @@ partial schema.
 from __future__ import annotations
 
 import importlib.util
+import logging.config
 import sys
 from collections.abc import Callable
 from pathlib import Path
@@ -25,7 +26,7 @@ import psycopg
 
 from app.config import ConfigError, load_settings
 from app.db import DatabaseUnavailable, MigrationRefused, conninfo_for, connect_with_retry
-from app.logging_setup import escape_text
+from app.logging_setup import LOGGING_CONFIG, escape_text
 
 MIGRATIONS_DIR = Path(__file__).resolve().parent / "migrations"
 # Arbitrary constant shared by every migrator. It must never change once used.
@@ -137,6 +138,9 @@ def describe_failure(exc: BaseException) -> str:
 
 
 def main() -> int:
+    # Same sanitizing log configuration as the server, so any record the database
+    # driver emits during migration is replaced by a fixed message.
+    logging.config.dictConfig(LOGGING_CONFIG)
     try:
         settings = load_settings()
         conninfo = conninfo_for(settings.database)

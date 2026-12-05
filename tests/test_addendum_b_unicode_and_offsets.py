@@ -136,8 +136,57 @@ def test_6_lengths_count_characters_of_the_nfc_text(local_api, shop):
     reply = create_promo(shop, "É" * 32)
     assert reply.status == 201 and reply.json()["promo_code"]["code"] == "É" * 32
     assert_error(create_promo(shop, "É" * 33), 400, "validation_error")
-    # 32 decomposed É (64 code points) is 32 characters after NFC: the same, taken, code.
+    # 32 decomposed É (E + U+0301, 64 code points) is 32 characters after NFC: taken.
     assert_error(create_promo(shop, "É" * 32), 409, "promo_code_taken")
+    # The ASCII bounds are unchanged.
+    assert_error(create_promo(shop, "abc"), 400, "validation_error")
+    assert create_promo(shop, "abcd").status == 201
+    assert create_promo(shop, "A" * 32).status == 201
+    assert_error(create_promo(shop, "A" * 33), 400, "validation_error")
+
+
+# --- Arjun 2026-12-05 (final candidate): the 32-character limit also applies to the returned
+# upper-case form at creation; str.upper() turns ß (U+00DF) into SS.
+
+SHARP_31 = "straße" + "a" * 25      # 31 characters; upper case: 32
+SHARP_32 = "straße" + "a" * 26      # 32 characters; upper case would be 33
+
+
+def test_6b_a_returned_code_of_exactly_32_characters_redeems_verbatim(local_api, shop):
+    assert len(SHARP_31) == 31 and len(SHARP_31.upper()) == 32
+    tt = priced_type(shop, price=1000)
+    reply = create_promo(shop, SHARP_31)
+    assert reply.status == 201
+    returned = reply.json()["promo_code"]["code"]
+    assert returned == "STRASSE" + "A" * 25 and len(returned) == 32
+    publish(local_api, shop.owner, shop.org_id, shop.event_id)
+    verbatim = checkout(local_api, register(local_api), shop, [line(tt)], code=returned)
+    assert verbatim.status == 201
+    assert verbatim.json()["order"]["promo_code"] == returned
+    assert verbatim.json()["order"]["discount_cents"] == 100
+    assert promo_redemptions(shop, reply.json()["promo_code"]["id"]) == 1
+    # The original sharp-s spelling is the same code.
+    original = checkout(local_api, register(local_api), shop, [line(tt)], code=SHARP_31)
+    assert original.status == 201 and original.json()["order"]["promo_code"] == returned
+    assert promo_redemptions(shop, reply.json()["promo_code"]["id"]) == 2
+
+
+def test_6c_a_code_that_would_return_33_characters_is_refused_at_creation(local_api, shop):
+    assert len(SHARP_32) == 32 and len(SHARP_32.upper()) == 33
+    tt = priced_type(shop, price=1000)
+    assert_error(create_promo(shop, SHARP_32), 400, "validation_error")
+    reply = shop.api.send(Request("GET", f"{_promos_path(shop)}?limit=200", headers=shop.owner.auth()))
+    assert reply.status == 200 and reply.json()["items"] == []
+    # At checkout that spelling matches no stored code: answered as any unknown code.
+    publish(local_api, shop.owner, shop.org_id, shop.event_id)
+    assert_error(checkout(local_api, register(local_api), shop, [line(tt)], code=SHARP_32),
+                 400, "invalid_promo_code")
+
+
+def test_6d_the_ss_spelling_of_a_sharp_s_code_is_taken(local_api, shop):
+    assert create_promo(shop, "straße-10").json()["promo_code"]["code"] == "STRASSE-10"
+    for code in ("STRASSE-10", "strasse-10", "STRAßE-10"):
+        assert_error(create_promo(shop, code), 409, "promo_code_taken")
 
 
 # --- Decision 1: seat labels ---------------------------------------------------------------

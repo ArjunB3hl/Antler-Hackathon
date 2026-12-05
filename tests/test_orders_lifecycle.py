@@ -166,7 +166,9 @@ def test_my_orders_lists_only_mine_oldest_first(local_api, shop):
     assert pay(local_api, me, mine[1]["id"]).status == 200
     listed = walk(local_api, me, "/api/me/orders", 2)
     assert [o["id"] for o in listed] == [o["id"] for o in mine]
-    assert all(set(o) == ORDER_KEYS for o in listed)
+    assert all(set(o) == ORDER_KEYS | {"tickets"} for o in listed)  # Addendum B R1.5
+    assert [len(o["tickets"]) for o in listed] == [0, 3, 0]
+    assert all(set(t) == TICKET_KEYS for t in listed[1]["tickets"])  # buyer holds all: codes
     assert listed[1]["status"] == "paid" and listed[1]["items"] == mine[1]["items"]
     assert walk(local_api, register(local_api), "/api/me/orders", 50) == []
 

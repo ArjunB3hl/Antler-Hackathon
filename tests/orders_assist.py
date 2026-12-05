@@ -19,6 +19,8 @@ PASSWORD = "correct horse battery"
 ORDER_KEYS = {
     "id", "user_id", "event_id", "status", "items", "total_cents", "expires_at",
     "card_last4", "paid_at", "created_at",
+    # Addendum B
+    "subtotal_cents", "discount_cents", "fees_cents", "tax_cents", "promo_code",
 }
 
 
@@ -150,7 +152,19 @@ def expire_now(db_sql, order_id: str) -> None:
 TICKET_KEYS = {
     "id", "order_id", "event_id", "ticket_type_id", "holder_email", "holder_name", "code",
     "status", "price_cents", "checked_in_at", "created_at",
+    # Addendum B
+    "price_paid_cents", "fee_cents", "tax_cents", "refunded_cents", "seat", "transfer_count",
 }
+
+
+def item(tt: str, quantity: int, unit_price_cents: int, *, discount: int = 0, fee: int = 0,
+         tax: int = 0, seats: list[str] | None = None) -> dict:
+    """An order item as returned since Addendum B (no promo, fee, tax or seats by default)."""
+    return {
+        "ticket_type_id": tt, "quantity": quantity, "unit_price_cents": unit_price_cents,
+        "unit_discount_cents": discount, "unit_fee_cents": fee, "unit_tax_cents": tax,
+        "seats": seats,
+    }
 
 
 @pytest.fixture

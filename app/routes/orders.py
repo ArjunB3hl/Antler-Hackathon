@@ -22,6 +22,7 @@ Every check precedes every write, so an unfillable line leaves every line untouc
 
 from __future__ import annotations
 
+import re
 import uuid
 from datetime import timedelta
 from typing import Annotated, Any
@@ -39,7 +40,11 @@ from app.identity import email_key
 from app.txretry import with_deadlock_retry
 from app.inventory import expire_due_holds_for, expire_order, release_order_holds
 from app.order_scope import member_covering
-from app.orders import ORDER_COLUMNS, ORDER_COLUMNS_O, issue_tickets, order_with_tickets
+from app.pricing import quote_unit
+from app.seats import hold_seats, label_key, resolve_seats, sell_seats
+from app.orders import (
+    ORDER_COLUMNS, ORDER_COLUMNS_O, ORDER_KEYS, issue_tickets, order_with_tickets,
+)
 from app.orgs import forbidden, not_found
 from app.routes.ledger import org_ledger
 from app.routes.order_lists import my_orders, my_tickets, org_orders
@@ -64,13 +69,79 @@ def _non_empty(value: list) -> list:
     return value
 
 
+def _seat_labels(value: list[str] | None) -> list[str] | None:
+    if value is None:
+        return None
+    if not value:
+        raise ValueError("must hold at least one seat")
+    for label in value:
+        if not isinstance(label, str) or not SEAT_LABEL.fullmatch(label):
+            raise ValueError("seat labels are 1 to 10 letters, digits or hyphens")
+    return value
+
+
 class OrderLine(StrictBody):
+    # Exactly one of `quantity` (unseated types) or `seats` (seated types, Addendum B).
     ticket_type_id: str
-    quantity: Annotated[int, AfterValidator(_positive)]
+    quantity: Annotated[int, AfterValidator(_positive)] | None = None
+    seats: Annotated[list[str], AfterValidator(_seat_labels)] | None = None
 
 
 class CreateOrderBody(StrictBody):
     items: Annotated[list[OrderLine], AfterValidator(_non_empty)]
+    promo_code: str | None = None
+
+
+SEAT_LABEL = re.compile(r"[A-Za-z0-9-]{1,10}")
+PROMO_CODE = re.compile(r"[A-Za-z0-9-]{4,32}")
+
+
+class Basket:
+    """The canonical order request: per ticket type either a quantity or a set of seat keys,
+    plus the upper-cased promo code. Its fingerprint ignores line order, the split of a type
+    over several lines and the order of seats; a body without seats and without a promo code
+    fingerprints exactly as before Addendum B, so older idempotency records still replay."""
+
+    def __init__(self, event_id: str, body: CreateOrderBody) -> None:
+        self.quantities: dict[str, int] = {}
+        self.seats: dict[str, list[str]] = {}   # tt -> seat label keys, sorted
+        self.duplicate_seat = False
+        self.mixed = False
+        for line in body.items:
+            tt = line.ticket_type_id
+            if (line.quantity is None) == (line.seats is None):
+                self.mixed = True  # neither or both: 400 validation_error
+                continue
+            if line.quantity is not None:
+                self.quantities[tt] = self.quantities.get(tt, 0) + line.quantity
+            else:
+                keys = self.seats.setdefault(tt, [])
+                for label in line.seats:
+                    key = label_key(label)
+                    if key in keys:
+                        self.duplicate_seat = True
+                    keys.append(key)
+        for keys in self.seats.values():
+            keys.sort()
+        if set(self.quantities) & set(self.seats):
+            self.mixed = True
+        self.promo_code = body.promo_code.upper() if body.promo_code is not None else None
+        fingerprint: dict = {"event_id": event_id}
+        if self.seats:
+            items = [(tt, qty) for tt, qty in self.quantities.items()]
+            items += [(tt, keys) for tt, keys in self.seats.items()]
+            fingerprint["items"] = sorted(items, key=lambda item: item[0])
+        else:
+            fingerprint["items"] = sorted(self.quantities.items())
+        if self.promo_code is not None:
+            fingerprint["promo_code"] = self.promo_code
+        self.fingerprint = idempotency.fingerprint(fingerprint)
+
+    def type_ids(self) -> list[str]:
+        return sorted(set(self.quantities) | set(self.seats))
+
+    def units(self, tt: str) -> int:
+        return self.quantities.get(tt) or len(self.seats.get(tt, ()))
 
 
 def _sold_out() -> ApiError:
@@ -81,12 +152,33 @@ def _sales_closed() -> ApiError:
     return ApiError(409, "sales_closed", "Sales are closed for a ticket type in this order")
 
 
+def _validation(message: str) -> ApiError:
+    return ApiError(400, "validation_error", message)
+
+
+def _invalid_promo() -> ApiError:
+    # One message for all four cases: unknown, inactive, outside its window, applies to nothing.
+    return ApiError(400, "invalid_promo_code", "The promo code is not valid for this order")
+
+
 _PUBLISHED_EVENT = "SELECT 1 FROM events WHERE id = %s AND status = 'published'"
 _LOCK_EVENT_SHARE = (
-    "SELECT org_id, starts_at FROM events WHERE id = %s AND status = 'published' FOR SHARE"
+    "SELECT org_id, starts_at, tax_rate_bps FROM events "
+    "WHERE id = %s AND status = 'published' FOR SHARE"
 )
+# The promo row, locked after the event and before the ticket types (global lock order).
+_LOCK_PROMO = """
+SELECT id, discount_type, discount_value, max_redemptions, ticket_type_ids, starts_at,
+       ends_at, active, redemptions
+FROM promo_codes WHERE event_id = %s AND code = %s
+FOR NO KEY UPDATE
+"""
+_ALREADY_REDEEMED = "SELECT 1 FROM promo_redemptions WHERE promo_code_id = %s AND user_id = %s"
+_REDEEM = "INSERT INTO promo_redemptions (promo_code_id, user_id, order_id) VALUES (%s, %s, %s)"
+_COUNT_REDEMPTION = "UPDATE promo_codes SET redemptions = redemptions + 1 WHERE id = %s"
 _LOCK_TICKET_TYPES = """
-SELECT id, price_cents, max_per_order, sales_start, sales_end, quantity - sold - held
+SELECT id, price_cents, max_per_order, sales_start, sales_end, quantity - sold - held,
+       fee_cents, seated
 FROM ticket_types
 WHERE event_id = %s AND id = ANY(%s)
 ORDER BY id
@@ -95,13 +187,14 @@ FOR NO KEY UPDATE
 _HOLD = "UPDATE ticket_types SET held = held + %s WHERE id = %s"
 _SELL = "UPDATE ticket_types SET sold = sold + %s WHERE id = %s"
 _INSERT_ORDER = f"""
-INSERT INTO orders (id, user_id, event_id, status, total_cents, expires_at, paid_at)
-VALUES (%s, %s, %s, %s, %s, %s, %s)
+INSERT INTO orders (id, user_id, event_id, status, total_cents, expires_at, paid_at,
+                    subtotal_cents, discount_cents, fees_cents, tax_cents, promo_code_id)
+VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
 RETURNING {ORDER_COLUMNS}
 """
 _INSERT_ITEM = (
-    "INSERT INTO order_items (order_id, ticket_type_id, quantity, unit_price_cents) "
-    "VALUES (%s, %s, %s, %s)"
+    "INSERT INTO order_items (order_id, ticket_type_id, quantity, unit_price_cents, "
+    "unit_discount_cents, unit_fee_cents, unit_tax_cents) VALUES (%s, %s, %s, %s, %s, %s, %s)"
 )
 _SELECT_ORDER_FOR_VIEW = f"""
 SELECT {ORDER_COLUMNS_O}, e.org_id, e.team_id
@@ -128,17 +221,22 @@ async def expire_overdue_holds(pool, event_id: str, ticket_type_ids: list[str]) 
 
 
 async def _place(
-    conn, user, key: str, event_id: str, canonical_lines: dict[str, int],
-    request_fingerprint: bytes, hold_seconds: int,
+    conn, user, key: str, event_id: str, basket: Basket, hold_seconds: int,
 ) -> Response:
-    """Step 6 as one transaction on `conn`; returns the 201 (or a replay)."""
+    """Step 6 as one transaction on `conn`; returns the 201 (or a replay).
+
+    Order of checks (Addendum B, contract B4): 400 validation_error -> 400 invalid_promo_code
+    -> 409 idempotency_conflict -> 409 sales_closed -> 409 sold_out / seat_unavailable ->
+    409 promo_code_already_used -> 409 promo_code_exhausted; every check before any write,
+    so a refused request changes no seat, counter or redemption.
+    """
     async with conn.transaction():
         # a. Serialize requests with this key; re-check under the lock.
         await idempotency.lock(conn, user["id"], key)
         stored = await idempotency.lookup(conn, user["id"], key)
         conflict = False
         if stored is not None:
-            if stored.fingerprint == request_fingerprint:
+            if stored.fingerprint == basket.fingerprint:
                 return stored.response()
             conflict = True
 
@@ -149,43 +247,97 @@ async def _place(
             # The record was re-checked under the advisory lock in (a), so a same-key winner
             # is already replayed above and none can commit while the lock is held.
             raise not_found()
-        org_id, starts_at = event
+        org_id, starts_at, tax_rate_bps = event
 
-        # c. The ticket-type rows, ascending id, one statement.
-        ids = sorted(canonical_lines)
+        # c. The promo row (before the ticket types: lock order), then the ticket types,
+        #    ascending id, one statement.
+        promo = None
+        if basket.promo_code is not None and PROMO_CODE.fullmatch(basket.promo_code):
+            cur = await conn.execute(_LOCK_PROMO, (event_id, basket.promo_code))
+            promo = await cur.fetchone()
+        ids = basket.type_ids()
         cur = await conn.execute(_LOCK_TICKET_TYPES, (event_id, ids))
         rows = await cur.fetchall()
+
+        # d. 400 validation_error: foreign types, quantity vs seats, labels, max_per_order.
         if len(rows) != len(ids):
-            raise ApiError(400, "validation_error", "A ticket type does not belong to this event")
-        for tt_id, _price, max_per_order, *_ in rows:
-            if canonical_lines[tt_id] > max_per_order:
+            raise _validation("A ticket type does not belong to this event")
+        seat_rows: dict[str, list[tuple[str, str, str]]] = {}
+        for tt_id, _price, max_per_order, _s, _e, _r, _fee, seated in rows:
+            if seated != (tt_id in basket.seats):
+                raise _validation(
+                    "Send seats for a seated ticket type and quantity for any other"
+                )
+            if seated:
+                found = await resolve_seats(conn, tt_id, basket.seats[tt_id])
+                if len(found) != len(basket.seats[tt_id]):
+                    raise _validation("A seat does not exist for this ticket type")
+                seat_rows[tt_id] = found
+            if basket.units(tt_id) > max_per_order:
                 raise ApiError(
                     400, "max_per_order_exceeded",
                     "The quantity for a ticket type exceeds its max_per_order",
                 )
 
-        # d. The 409s, in order.
-        if conflict:
-            raise idempotency.conflict()
+        # e. 400 invalid_promo_code: unknown, inactive, outside its window, or no type of the
+        #    order is eligible -- all with the same message.
         cur = await conn.execute("SELECT clock_timestamp()")
         (now,) = await cur.fetchone()
-        for _tt, _price, _max, sales_start, sales_end, _remaining in rows:
+        eligible: set[str] = set()
+        if basket.promo_code is not None:
+            if promo is None:
+                raise _invalid_promo()
+            (_pid, _dtype, _dvalue, _max, promo_types, p_start, p_end, active, _used) = promo
+            eligible = set(ids) if not promo_types else set(ids) & set(promo_types)
+            if (
+                not active
+                or (p_start is not None and now < p_start)
+                or (p_end is not None and now >= p_end)
+                or not eligible
+            ):
+                raise _invalid_promo()
+
+        # f. The 409s, in order.
+        if conflict:
+            raise idempotency.conflict()
+        for _tt, _price, _max, sales_start, sales_end, *_ in rows:
             if (
                 now >= starts_at
                 or (sales_start is not None and now < sales_start)
                 or (sales_end is not None and now >= sales_end)
             ):
                 raise _sales_closed()
-        for tt_id, _price, _max, _start, _end, remaining in rows:
-            if remaining < canonical_lines[tt_id]:
+        for tt_id, _price, _max, _start, _end, remaining, _fee, seated in rows:
+            if seated:
+                if any(status != "available" for _sid, _label, status in seat_rows[tt_id]):
+                    raise ApiError(409, "seat_unavailable", "A requested seat is not available")
+            elif remaining < basket.units(tt_id):
                 raise _sold_out()
+        if promo is not None:
+            promo_id, dtype, dvalue, max_redemptions, *_rest, used = promo
+            cur = await conn.execute(_ALREADY_REDEEMED, (promo_id, user["id"]))
+            if await cur.fetchone() is not None:
+                raise ApiError(409, "promo_code_already_used",
+                               "You have already used this promo code")
+            if max_redemptions is not None and used >= max_redemptions:
+                raise ApiError(409, "promo_code_exhausted", "This promo code has been used up")
 
-        # e. Writes.
-        items = [(tt_id, canonical_lines[tt_id], price) for tt_id, price, *_ in rows]
-        total = sum(qty * price for _tt, qty, price in items)
-        free = total == 0
-        for tt_id, qty, _price in items:
-            await conn.execute(_SELL if free else _HOLD, (qty, tt_id))
+        # g. Writes: price every unit once (app.pricing), store the quote on the order lines.
+        items = []
+        for tt_id, price, _max, _s, _e, _r, fee, _seated in rows:
+            quote = quote_unit(
+                price_cents=price, fee_cents=fee, tax_rate_bps=tax_rate_bps,
+                discount_type=promo[1] if promo is not None else None,
+                discount_value=promo[2] if promo is not None else None,
+                eligible=tt_id in eligible,
+            )
+            items.append((tt_id, basket.units(tt_id), quote))
+        subtotal = sum(qty * q.price_cents for _tt, qty, q in items)
+        discount = sum(qty * q.discount_cents for _tt, qty, q in items)
+        fees = sum(qty * q.fee_cents for _tt, qty, q in items)
+        tax = sum(qty * q.tax_cents for _tt, qty, q in items)
+        total = subtotal - discount + fees + tax
+        free = total == 0  # a zero price with a fee is not free
         order_id = str(uuid.uuid4())
         cur = await conn.execute(
             _INSERT_ORDER,
@@ -195,26 +347,43 @@ async def _place(
                 total,
                 None if free else now + timedelta(seconds=hold_seconds),
                 now if free else None,
+                subtotal, discount, fees, tax,
+                promo[0] if promo is not None else None,
             ),
         )
         order_row = await cur.fetchone()
-        for tt_id, qty, price in items:
-            await conn.execute(_INSERT_ITEM, (order_id, tt_id, qty, price))
+        if promo is not None:
+            # One redemption per order, from the moment it is created (pending or paid).
+            await conn.execute(_REDEEM, (promo[0], user["id"], order_id))
+            await conn.execute(_COUNT_REDEMPTION, (promo[0],))
+        for tt_id, qty, q in items:  # ascending ticket-type id
+            await conn.execute(
+                _INSERT_ITEM,
+                (order_id, tt_id, qty, q.price_cents, q.discount_cents, q.fee_cents, q.tax_cents),
+            )
+            await conn.execute(_SELL if free else _HOLD, (qty, tt_id))
+            if tt_id in seat_rows:
+                held = await hold_seats(conn, tt_id, [sid for sid, *_ in seat_rows[tt_id]], order_id)
+                assert held  # checked available under the same ticket-type lock in (f)
+        buyer_key = email_key(user["email"])
         if free:
-            # A zero total is paid at once: tickets now, no ledger entry.
+            # A zero total is paid at once: seats sold, tickets now, no ledger entry.
+            await sell_seats(conn, order_id)
             await issue_tickets(
-                conn, order_id, event_id, items,
-                holder_email=user["email"], holder_email_key=email_key(user["email"]),
+                conn, order_id, event_id,
+                [(tt, qty, q.price_cents, q.discount_cents, q.fee_cents, q.tax_cents)
+                 for tt, qty, q in items],
+                holder_email=user["email"], holder_email_key=buyer_key,
                 holder_name=user["name"],
             )
-        payload = await order_with_tickets(conn, order_row)
+        payload = await order_with_tickets(conn, order_row, viewer_email_key=buyer_key)
         if free:
             # WEBHOOK (open, Fable/Arjun): does an order created `paid` at a zero total fire
             # order.paid? If yes: record_event(conn, org_id=org_id, event_type="order.paid",
             #                                  data={"order": payload["order"]})
             pass
         text = JSONResponse(payload).body.decode("utf-8")
-        await idempotency.store(conn, user["id"], key, request_fingerprint, 201, text, order_id)
+        await idempotency.store(conn, user["id"], key, basket.fingerprint, 201, text, order_id)
 
     return Response(text.encode("utf-8"), 201, media_type="application/json")
 
@@ -237,16 +406,8 @@ async def create_order(request: Request) -> Response:
     except ApiError as exc:
         held_error = held_error or exc
 
-    canonical_lines: dict[str, int] = {}
-    request_fingerprint = b""
-    if body is not None:
-        for line in body.items:
-            canonical_lines[line.ticket_type_id] = (
-                canonical_lines.get(line.ticket_type_id, 0) + line.quantity
-            )
-        request_fingerprint = idempotency.fingerprint(
-            {"event_id": event_id, "items": sorted(canonical_lines.items())}
-        )
+    basket = Basket(event_id, body) if body is not None else None
+    request_fingerprint = basket.fingerprint if basket is not None else b""
 
     # 3. Replay before anything else is checked.
     if held_error is None:
@@ -273,19 +434,21 @@ async def create_order(request: Request) -> Response:
     # 5. The held 400.
     if held_error is not None:
         raise held_error
-    assert key is not None and body is not None
-    if any(not is_well_formed_id(tt) for tt in canonical_lines):
-        raise ApiError(400, "validation_error", "A ticket type does not belong to this event")
+    assert key is not None and basket is not None
+    if basket.mixed:
+        raise _validation("Each line sends either quantity or seats, and a ticket type one of them")
+    if basket.duplicate_seat:
+        raise _validation("The same seat appears twice in this order")
+    if any(not is_well_formed_id(tt) for tt in basket.type_ids()):
+        raise _validation("A ticket type does not belong to this event")
 
     # 6. Release every overdue hold on the requested types, so an already expired hold never
-    #    causes a false sold_out (however many other overdue orders the event has).
-    await expire_overdue_holds(pool, event_id, sorted(canonical_lines))
+    #    causes a false sold_out or seat_unavailable (however many other overdue orders the
+    #    event has). It also gives back the promo uses of those expired orders.
+    await expire_overdue_holds(pool, event_id, basket.type_ids())
 
     return await with_deadlock_retry(
-        pool,
-        lambda conn: _place(
-            conn, user, key, event_id, canonical_lines, request_fingerprint, hold_seconds
-        ),
+        pool, lambda conn: _place(conn, user, key, event_id, basket, hold_seconds),
     )
 
 
@@ -309,7 +472,14 @@ async def get_order(request: Request) -> JSONResponse:
                 # an org member who covers the order's event may view; anyone else 404,
                 # the same body as an unknown id.
                 await member_covering(conn, org_id, user, team_id)
-            payload = await order_with_tickets(conn, order_row)
+                # Organizer view: codes as before (owners and staff covering the event).
+                payload = await order_with_tickets(conn, order_row, viewer_is_org_member=True)
+            else:
+                # Buyer view (Addendum B): every ticket of the order, `code` only on those the
+                # buyer still holds; a ticket passed on shows its new holder_email, no code.
+                payload = await order_with_tickets(
+                    conn, order_row, viewer_email_key=email_key(user["email"])
+                )
     return JSONResponse(payload)
 
 
@@ -335,9 +505,10 @@ _ORDER_OWNERSHIP = (
 )
 _LOCK_ORDER_EVENT = "SELECT status FROM events WHERE id = %s FOR SHARE"
 _LOCK_ORDER = f"SELECT {ORDER_COLUMNS} FROM orders WHERE id = %s FOR NO KEY UPDATE"
+# The quote stored at creation: payment and tickets use it, nothing is re-priced.
 _ITEMS_FOR_PAY = (
-    "SELECT ticket_type_id, quantity, unit_price_cents FROM order_items "
-    "WHERE order_id = %s ORDER BY ticket_type_id"
+    "SELECT ticket_type_id, quantity, unit_price_cents, unit_discount_cents, unit_fee_cents, "
+    "unit_tax_cents FROM order_items WHERE order_id = %s ORDER BY ticket_type_id"
 )
 _HOLD_TO_SOLD = "UPDATE ticket_types SET held = held - %s, sold = sold + %s WHERE id = %s"
 _MARK_PAID = f"""
@@ -346,8 +517,8 @@ WHERE id = %s
 RETURNING {ORDER_COLUMNS}
 """
 _INSERT_LEDGER = (
-    "INSERT INTO ledger_entries (id, org_id, order_id, type, amount_cents) "
-    "VALUES (%s, %s, %s, %s, %s)"
+    "INSERT INTO ledger_entries (id, org_id, order_id, type, amount_cents, fee_cents, tax_cents) "
+    "VALUES (%s, %s, %s, 'payment', %s, %s, %s)"
 )
 
 
@@ -414,8 +585,9 @@ async def _pay(conn, order_id: str, org_id: str, event_id: str, user, succeed: b
         else:
             cur = await conn.execute(_ITEMS_FOR_PAY, (order_id,))
             items = await cur.fetchall()
-            for tt_id, qty, _price in items:  # ascending ticket-type id
+            for tt_id, qty, *_quote in items:  # ascending ticket-type id
                 await conn.execute(_HOLD_TO_SOLD, (qty, qty, tt_id))
+            await sell_seats(conn, order_id)
             cur = await conn.execute(_MARK_PAID, (now, SUCCESS_CARD[-4:], order_id))
             order_row = await cur.fetchone()
             await issue_tickets(
@@ -423,10 +595,16 @@ async def _pay(conn, order_id: str, org_id: str, event_id: str, user, succeed: b
                 holder_email=user["email"], holder_email_key=email_key(user["email"]),
                 holder_name=user["name"],
             )
+            # The payment is the stored total_cents (Addendum B: never re-priced).
+            o = dict(zip(ORDER_KEYS, order_row))
             await conn.execute(
-                _INSERT_LEDGER, (str(uuid.uuid4()), org_id, order_id, "payment", order_row[4])
+                _INSERT_LEDGER,
+                (str(uuid.uuid4()), org_id, order_id, o["total_cents"], o["fees_cents"],
+                 o["tax_cents"]),
             )
-            payload = await order_with_tickets(conn, order_row)
+            payload = await order_with_tickets(
+                conn, order_row, viewer_email_key=email_key(user["email"])
+            )
             # The webhook event exists exactly when the payment commits (same transaction).
             await record_event(
                 conn, org_id=org_id, event_type="order.paid", data={"order": payload["order"]},
@@ -478,8 +656,9 @@ async def _cancel(conn, order_id: str, event_id: str) -> Response:
         else:
             cur = await conn.execute(_MARK_CANCELLED, (order_id,))
             order_row = await cur.fetchone()
-            await release_order_holds(conn, order_id)  # ascending ticket-type id
-            payload = await order_with_tickets(conn, order_row)
+            # Promo redemption, then ticket types ascending with their exact seats.
+            await release_order_holds(conn, order_id)
+            payload = await order_with_tickets(conn, order_row)  # pending: no tickets
     if expired:
         raise _invalid_state()
     return JSONResponse({"order": payload["order"]})

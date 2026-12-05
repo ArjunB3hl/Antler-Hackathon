@@ -17,6 +17,7 @@ import pytest
 from tests.db_assist import checked, db_sql, require_app_base_url  # noqa: F401  (db_sql is a fixture)
 from tests.http_harness import Request
 from tests.orders_assist import (  # noqa: F401  (shop is a fixture)
+    item,
     ORDER_KEYS, TICKET_KEYS, User, assert_error, expire_now, holds_reconcile, line, new_event,
     order, publish, published, register, send_many, shop, staff_of,
 )
@@ -212,8 +213,8 @@ def test_pending_order_shape(local_api, shop):
     assert o["status"] == "pending"
     # Lines merged per ticket type, listed in ticket-type creation order.
     assert o["items"] == [
-        {"ticket_type_id": tt_a, "quantity": 1, "unit_price_cents": 1000},
-        {"ticket_type_id": tt_b, "quantity": 3, "unit_price_cents": 1000},
+        item(tt_a, 1, 1000),
+        item(tt_b, 3, 1000),
     ]
     assert o["total_cents"] == 4000
     assert o["card_last4"] is None and o["paid_at"] is None
@@ -475,7 +476,7 @@ def test_one_line_of_n_and_n_unit_lines_are_the_same_request(local_api, shop):
     # And the split form is accepted on its own, first.
     other = order(local_api, buyer, shop.event_id, [line(tt)] * 150, key="split-first")
     assert other.status == 201
-    assert other.json()["order"]["items"] == [{"ticket_type_id": tt, "quantity": 150, "unit_price_cents": 1000}]
+    assert other.json()["order"]["items"] == [item(tt, 150, 1000)]
 
 
 def test_db_assisted_the_only_expired_hold_beyond_a_hundred_other_overdue_orders(local_api, shop, db_sql):

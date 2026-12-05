@@ -19,7 +19,9 @@ from starlette.responses import JSONResponse
 from app.auth import authenticate
 from app.identity import email_key
 from app.order_scope import ORG_ORDERS_COVERED, org_list_scope
-from app.orders import ORDER_COLUMNS, ORDER_COLUMNS_O, TICKET_COLUMNS, order_json, ticket_json
+from app.orders import (
+    ITEM_SEATS_SQL, ORDER_COLUMNS, ORDER_COLUMNS_O, TICKET_COLUMNS, order_json, ticket_json,
+)
 from app.pagination import finish_page, read_page
 
 _READ_ONLY_SNAPSHOT = "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY"
@@ -38,8 +40,9 @@ WHERE e.org_id = %s AND {ORG_ORDERS_COVERED} AND o.seq > %s
 ORDER BY o.seq
 LIMIT %s
 """
-_ITEMS_OF_ORDERS = """
-SELECT i.order_id, i.ticket_type_id, i.quantity, i.unit_price_cents
+_ITEMS_OF_ORDERS = f"""
+SELECT i.order_id, i.ticket_type_id, i.quantity, i.unit_price_cents, i.unit_discount_cents,
+       i.unit_fee_cents, i.unit_tax_cents, {ITEM_SEATS_SQL}
 FROM order_items i JOIN ticket_types t ON t.id = i.ticket_type_id
 WHERE i.order_id = ANY(%s)
 ORDER BY t.seq
@@ -57,8 +60,8 @@ async def _orders_page(conn, rows: list[tuple]) -> tuple[list[tuple], dict[str, 
     items: dict[str, list[tuple]] = defaultdict(list)
     if rows:
         cur = await conn.execute(_ITEMS_OF_ORDERS, ([row[0] for row in rows],))
-        for order_id, tt_id, qty, price in await cur.fetchall():
-            items[order_id].append((tt_id, qty, price))
+        for order_id, *item in await cur.fetchall():
+            items[order_id].append(tuple(item))
     return rows, items
 
 
@@ -113,6 +116,8 @@ async def my_tickets(request: Request) -> JSONResponse:
             )
             rows = await cur.fetchall()
     body = finish_page(
-        request, scope, page, rows, lambda row: row[-1], lambda row: ticket_json(row[:-1])
+        request, scope, page, rows, lambda row: row[-1],
+        # The caller is the current holder of every ticket listed here: codes shown.
+        lambda row: ticket_json(row[:-1], include_code=True),
     )
     return JSONResponse(body)

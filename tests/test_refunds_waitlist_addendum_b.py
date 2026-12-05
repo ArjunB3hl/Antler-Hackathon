@@ -21,7 +21,7 @@ import pytest
 from tests.http_harness import Request
 from tests.refunds_waitlist_support import (
     GOOD_CARD, Shop, User, assert_refunds_match_ledger, checked, ledger, new_shop,
-    psql, refund, register, require_app_base_url,
+    psql, refund, register, require_app_base_url, why,
 )
 
 require_app_base_url()
@@ -64,7 +64,7 @@ def plain_type(shop: Shop, quantity: int, price: int, fee: int) -> str:
 def set_tax(shop: Shop, bps: int) -> None:
     reply = _send(shop.api, "PATCH", f"/api/orgs/{shop.org_id}/events/{shop.event_id}",
                   {"tax_rate_bps": bps}, shop.owner)
-    assert reply.status == 200, reply.status
+    assert reply.status == 200, why(reply)
     assert reply.json()["event"]["tax_rate_bps"] == bps
 
 
@@ -106,7 +106,7 @@ def order(api, user: User, event_id: str, tt: str, *, seats=None, qty=None, code
 
 def pay(api, user: User, order_id: str) -> dict:
     reply = _send(api, "POST", f"/api/orders/{order_id}/pay", {"card_number": GOOD_CARD}, user)
-    assert reply.status == 200, reply.status
+    assert reply.status == 200, why(reply)
     return view(api, user, order_id)
 
 
@@ -406,9 +406,12 @@ def test_unseated_promotion_prices_fresh_with_fee_and_tax(local_api):
     shop.publish()
     buyer, waiter = register(local_api), register(local_api)
     reply = order(local_api, buyer, shop.event_id, tt, qty=1)
+    assert reply.status == 201, why(reply)
     data = pay(local_api, buyer, reply.json()["order"]["id"])
-    assert join(local_api, waiter, Venue(shop, tt)).status == 201
-    assert refund(local_api, shop, data["order"]["id"], [data["tickets"][0]["id"]]).status == 201
+    reply = join(local_api, waiter, Venue(shop, tt))
+    assert reply.status == 201, why(reply)
+    reply = refund(local_api, shop, data["order"]["id"], [data["tickets"][0]["id"]])
+    assert reply.status == 201, why(reply)
     (promoted,) = orders_of(waiter, shop.event_id)
     assert promoted[1:] == ("pending", 1000 + 100 + 143)  # 13% of 1,100 = 143
     assert assert_refunds_match_ledger(shop.org_id) == 1000 + 143

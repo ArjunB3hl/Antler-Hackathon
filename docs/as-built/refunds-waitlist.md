@@ -79,9 +79,11 @@ cascade: lock the event's orders (ascending id) and ticket types (ascending id);
 set-based statements keyed by the event: void every non-void ticket (checked-in and
 complimentary included) returning per-order sums; `paid`/`partially_refunded` → `refunded`;
 one `refund` ledger entry per such order for the tickets voided now with amount > 0;
+one `refunds` row per such order (amount 0 included) for the tickets voided now;
 `pending` → `cancelled`; `sold = held = 0` without the release hook; waitlist entries deleted;
-event `cancelled`; `order.refunded` per refunded order, then `event.cancelled`. Constant
-statement count except `record_event`, which runs once per refunded order.
+event `cancelled`; `order.refunded` per refunded order with `data = {"refund", "order"}`
+(the refund serialized by `app.refunds.refund_json`, Arjun 2026-12-05), then `event.cancelled`.
+Constant statement count except `record_event`, which runs once per refunded order.
 
 ## Addendum A (teams) in this area
 
@@ -115,8 +117,13 @@ statement count except `record_event`, which runs once per refunded order.
   now gets `refunded_cents = price_paid_cents + fee_cents + tax_cents`; a ticket refunded earlier
   is not touched (built default, the question is with Arjun; the one place is
   `app.event_cancel.CANCEL_OWED_*`, and the alternative is one word). One refund entry per order
-  owed > 0, with its fee and tax parts. Every seat of the event becomes `available`, counters
-  `sold = held = 0`, waitlist cleared, nobody promoted.
+  owed > 0, with its fee and tax parts. One `refunds` row per refunded order (Arjun 2026-12-05):
+  `amount_cents` = the order's owed sum (= its ledger entry, 0 for a 0-total order, which gets no
+  entry), `ticket_ids` = the tickets voided now in ticket order; the `order.refunded` webhook
+  carries it as `data.refund`. An order with no ticket voided now (only possible for rows made
+  outside the API) keeps `data = {"order"}`, since a refund row needs at least one ticket.
+  Every seat of the event becomes `available`, counters `sold = held = 0`, waitlist cleared,
+  nobody promoted.
 - **Promotion (`app.waitlist.on_inventory_released`):** priced fresh with `app.pricing.quote_unit`
   (current price, fee and tax rate, never a promo); the order stores subtotal/fees/tax/total and
   the line's unit columns. Branches on `quote.total_cents == 0` (R1.4): zero total → `paid` at

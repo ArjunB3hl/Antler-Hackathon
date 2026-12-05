@@ -188,17 +188,24 @@ def test_db_assisted_cancel_racing_refunds_with_a_waitlist(local_api, iteration)
 
 
 def assert_no_duplicate_refund_events(shop) -> None:
-    """One order.refunded per refund row, and at most one cancel-origin event (no `refund` key) per order."""
+    """One order.refunded per refund row, each naming its own refund row exactly once.
+
+    Since Arjun's 2026-12-05 decision an event cancel also writes a refund row per refunded
+    order and its event carries `{"refund", "order"}`, so every order.refunded has a refund.
+    """
     org = checked(shop.org_id)
-    refund_events = int(psql(
-        f"SELECT count(*) FROM webhook_events WHERE org_id = '{org}' AND type = 'order.refunded' "
-        "AND body::jsonb -> 'data' ? 'refund'"))
-    assert refund_events == int(psql(f"SELECT count(*) FROM refunds WHERE org_id = '{org}'"))
-    worst = psql(
-        "SELECT coalesce(max(n), 0) FROM (SELECT count(*) AS n FROM webhook_events "
-        f"WHERE org_id = '{org}' AND type = 'order.refunded' AND NOT (body::jsonb -> 'data' ? 'refund') "
-        "GROUP BY body::jsonb -> 'data' -> 'order' ->> 'id') x")
-    assert int(worst) <= 1
+    out = psql(
+        "SELECT count(*), count(DISTINCT body::jsonb -> 'data' -> 'refund' ->> 'id'), "
+        "count(*) FILTER (WHERE NOT (body::jsonb -> 'data' ? 'refund')) "
+        f"FROM webhook_events WHERE org_id = '{org}' AND type = 'order.refunded'")
+    events, distinct_refunds, without_refund = (int(x) for x in out.split("|"))
+    rows = int(psql(f"SELECT count(*) FROM refunds WHERE org_id = '{org}'"))
+    assert (events, distinct_refunds, without_refund) == (rows, rows, 0)
+    orphans = psql(
+        f"SELECT count(*) FROM webhook_events w WHERE w.org_id = '{org}' AND w.type = 'order.refunded' "
+        "AND NOT EXISTS (SELECT 1 FROM refunds r WHERE r.id = w.body::jsonb -> 'data' -> 'refund' ->> 'id' "
+        "AND r.order_id = w.body::jsonb -> 'data' -> 'order' ->> 'id')")
+    assert int(orphans) == 0
 
 
 def test_db_assisted_cancel_after_promotions(local_api):

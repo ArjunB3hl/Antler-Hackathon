@@ -387,7 +387,8 @@ def test_zero_total_seat_promotion_is_paid_with_its_seat(local_api):
     shop.publish()
     buyer, waiter = register(local_api), register(local_api)
     reply = order(local_api, buyer, shop.event_id, tt, seats=["F1"])
-    assert reply.status == 201 and reply.json()["order"]["status"] == "paid"
+    assert reply.status == 201, why(reply)
+    assert reply.json()["order"]["status"] == "paid"
     data = view(local_api, buyer, reply.json()["order"]["id"])
     v = Venue(shop, tt)
     assert join(local_api, waiter, v).status == 201
@@ -703,3 +704,109 @@ def test_gap_event_cancel_with_a_promoted_pending_order_and_paid_promo_orders(lo
 def seat_map_db_all_available(tt: str) -> bool:
     """The public seat map 404s on a cancelled event, so the seat rows are read directly."""
     return psql(f"SELECT count(*) FROM seats WHERE ticket_type_id = '{checked(tt)}' AND status <> 'available'") == "0"
+
+
+
+# --- Arjun 2026-12-05: event cancel's order.refunded carries {"refund", "order"} ----------------------
+
+REFUND_KEYS = {"id", "order_id", "amount_cents", "ticket_ids", "created_at"}
+
+
+def refunded_events(org_id: str) -> list[dict]:
+    """The stored order.refunded bodies (codes are stripped before storage), oldest first."""
+    import json
+
+    out = psql("SELECT body FROM webhook_events WHERE org_id = "
+               f"'{checked(org_id)}' AND type = 'order.refunded' ORDER BY seq")
+    return [json.loads(line) for line in out.splitlines() if line]
+
+
+def refund_rows(org_id: str) -> list[tuple[str, str, int, str]]:
+    out = psql("SELECT id, order_id, amount_cents, array_to_string(ticket_ids, ',') FROM refunds "
+               f"WHERE org_id = '{checked(org_id)}' ORDER BY seq")
+    return [(a, b, int(c), d) for a, b, c, d in (line.split("|") for line in out.splitlines() if line)]
+
+
+def counts(org_id: str) -> tuple[int, int, int]:
+    o = checked(org_id)
+    out = psql(f"SELECT (SELECT count(*) FROM refunds WHERE org_id = '{o}'), "
+               f"(SELECT count(*) FROM ledger_entries WHERE org_id = '{o}'), "
+               f"(SELECT count(*) FROM webhook_events WHERE org_id = '{o}')")
+    a, b, c = out.split("|")
+    return int(a), int(b), int(c)
+
+
+def test_cancel_refund_object_for_one_paid_order(local_api, venue):
+    """(a) the 556c reference order: one refund row, entry and webhook, all naming 556 and A1's ticket."""
+    shop = venue.shop
+    buyer, data = reference_purchase(local_api, venue)
+    ticket_id = data["tickets"][0]["id"]
+    assert cancel_event(local_api, shop).status == 200
+    ((refund_id, order_id, amount, tickets),) = refund_rows(shop.org_id)
+    assert (order_id, amount, tickets) == (data["order"]["id"], CANCELLED, ticket_id)
+    assert ledger(shop.org_id) == (TOTAL, CANCELLED, 1)
+    assert refund_parts(shop.org_id) == (4, 51)
+    t = view(local_api, buyer, data["order"]["id"])["tickets"][0]
+    assert (t["status"], t["refunded_cents"]) == ("void", CANCELLED)
+    (event,) = refunded_events(shop.org_id)
+    assert set(event["data"]) == {"refund", "order"}
+    r, o = event["data"]["refund"], event["data"]["order"]
+    assert set(r) == REFUND_KEYS
+    assert set(o) == set(data["order"])  # the order route's public shape, Addendum B fields included
+    assert (r["id"], r["order_id"], r["amount_cents"], r["ticket_ids"]) == (refund_id, o["id"], CANCELLED, [ticket_id])
+    assert r["order_id"] == data["order"]["id"]
+    assert (o["status"], o["total_cents"], o["fees_cents"], o["tax_cents"]) == ("refunded", TOTAL, 4, 51)
+    assert assert_refunds_match_ledger(shop.org_id) == CANCELLED
+
+
+def test_cancel_refund_object_lists_only_tickets_voided_now(local_api, venue):
+    """(b) two-ticket order, one refunded earlier (552), then cancel: 556 for the second only."""
+    shop = venue.shop
+    buyer = register(local_api)
+    reply = order(local_api, buyer, shop.event_id, venue.tt, seats=["A1", "A2"], code=PROMO)
+    assert reply.status == 201, why(reply)
+    data = pay(local_api, buyer, reply.json()["order"]["id"])
+    first, second = data["tickets"]
+    assert refund(local_api, shop, data["order"]["id"], [first["id"]]).status == 201
+    assert cancel_event(local_api, shop).status == 200
+    rows = refund_rows(shop.org_id)
+    assert [(r[2], r[3]) for r in rows] == [(REFUNDED, first["id"]), (CANCELLED, second["id"])]
+    events = refunded_events(shop.org_id)
+    assert len(events) == 2
+    r = events[1]["data"]["refund"]
+    assert (r["id"], r["amount_cents"], r["ticket_ids"]) == (rows[1][0], CANCELLED, [second["id"]])
+    assert events[1]["data"]["order"]["status"] == "refunded"
+    assert ledger(shop.org_id) == (2 * TOTAL, REFUNDED + CANCELLED, 2)
+    assert assert_refunds_match_ledger(shop.org_id) == REFUNDED + CANCELLED
+
+
+def test_cancel_refund_object_for_a_zero_total_order_has_amount_zero_and_no_ledger_entry(local_api):
+    """Built per the decision: the webhook still fires with a 0-amount refund; no ledger entry."""
+    shop = new_shop(local_api)
+    tt = plain_type(shop, 5, price=0, fee=0)
+    shop.publish()
+    buyer = register(local_api)
+    reply = order(local_api, buyer, shop.event_id, tt, qty=2)
+    assert reply.status == 201, why(reply)
+    assert reply.json()["order"]["status"] == "paid"
+    data = view(local_api, buyer, reply.json()["order"]["id"])
+    assert cancel_event(local_api, shop).status == 200
+    ((_rid, order_id, amount, tickets),) = refund_rows(shop.org_id)
+    assert (order_id, amount) == (data["order"]["id"], 0)
+    assert sorted(tickets.split(",")) == sorted(t["id"] for t in data["tickets"])
+    assert ledger(shop.org_id) == (0, 0, 0)
+    (event,) = refunded_events(shop.org_id)
+    assert event["data"]["refund"]["amount_cents"] == 0
+    assert assert_refunds_match_ledger(shop.org_id) == 0
+
+
+def test_repeat_cancel_writes_nothing(local_api, venue):
+    """(c) a second cancel: same status code as before (409 event_cancelled), nothing new written."""
+    shop = venue.shop
+    reference_purchase(local_api, venue)
+    assert cancel_event(local_api, shop).status == 200
+    before = counts(shop.org_id)
+    assert before[0] == 1
+    assert_error(cancel_event(local_api, shop), 409, "event_cancelled")
+    assert counts(shop.org_id) == before
+    assert assert_refunds_match_ledger(shop.org_id) == CANCELLED

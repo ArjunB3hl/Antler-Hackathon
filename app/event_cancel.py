@@ -23,7 +23,9 @@ from ids collected earlier (defence in depth against a promotion that slipped pa
    for a ticket voided now, 0 for a ticket refunded earlier), returning per order the sums;
 2. every `paid` / `partially_refunded` order becomes `refunded`;
 3. ONE `refund` ledger entry per order whose sum from step 1 is > 0, with its fee and tax
-   parts (contract R1.1);
+   parts (contract R1.1); and ONE `refunds` row per order moved to `refunded` in step 2
+   (amount = that order's sum from step 1, possibly 0; ticket_ids = its tickets voided now), so
+   its `order.refunded` carries `{"refund", "order"}` like a direct refund (Arjun, 2026-12-05);
 4. (pending orders: done in step 0);
 5. every seat of the event becomes `available`, and the event's ticket types get `sold = 0,
    held = 0` (every ticket is void and no order is pending any more) WITHOUT calling the
@@ -31,8 +33,9 @@ from ids collected earlier (defence in depth against a promotion that slipped pa
 6. the event's waitlist entries are deleted (under the ticket-type locks, so no later
    promotion can find one);
 7. the event becomes `cancelled`;
-8. webhook events: `order.refunded` (`{"order": ...}`) for each order moved to `refunded`
-   here, then `event.cancelled` (`{"event": ...}`) last.
+8. webhook events: `order.refunded` (`{"refund": ..., "order": ...}`, the refund serialized by
+   `app.refunds.refund_json` as the refund route's 201) for each order moved to `refunded` here,
+   then `event.cancelled` (`{"event": ...}`) last.
 
 Steps 1-7 are a constant number of statements whatever the event's size. Step 8 calls
 `record_event` once per refunded order (two statements each).
@@ -40,6 +43,7 @@ Steps 1-7 are a constant number of statements whatever the event's size. Step 8 
 
 from __future__ import annotations
 
+import json
 from collections import defaultdict
 from typing import Any
 
@@ -47,6 +51,7 @@ from psycopg import AsyncConnection
 
 from app.inventory import release_promo_redemptions
 from app.orders import ITEM_SEATS_SQL, ORDER_COLUMNS, order_json
+from app.refunds import REFUND_COLUMNS, refund_json
 from app.routes.events import EVENT_COLUMNS, event_json
 from app.webhooks.events import EVENT_CANCELLED, ORDER_REFUNDED, record_event
 
@@ -68,7 +73,7 @@ CANCEL_OWED_FEE = "CASE WHEN status <> 'void' THEN fee_cents ELSE 0 END"
 CANCEL_OWED_TAX = "CASE WHEN status <> 'void' THEN tax_cents ELSE 0 END"
 _VOID_ALL = f"""
 WITH owed AS (
-    SELECT id, order_id,
+    SELECT id, seq, order_id, status <> 'void' AS fresh,
            CASE WHEN order_id IS NULL THEN 0 ELSE {CANCEL_OWED_PRICE} END AS price,
            CASE WHEN order_id IS NULL THEN 0 ELSE {CANCEL_OWED_FEE} END AS fee,
            CASE WHEN order_id IS NULL THEN 0 ELSE {CANCEL_OWED_TAX} END AS tax
@@ -78,9 +83,11 @@ WITH owed AS (
     SET status = 'void', refunded_cents = t.refunded_cents + o.price + o.fee + o.tax
     FROM owed o
     WHERE t.id = o.id AND (t.status <> 'void' OR o.price + o.fee + o.tax > 0)
-    RETURNING o.order_id, o.price, o.fee, o.tax
+    RETURNING o.id, o.seq, o.fresh, o.order_id, o.price, o.fee, o.tax
 )
-SELECT order_id, sum(price + fee + tax)::bigint, sum(fee)::bigint, sum(tax)::bigint FROM voided
+SELECT order_id, sum(price + fee + tax)::bigint, sum(fee)::bigint, sum(tax)::bigint,
+       coalesce(array_agg(id ORDER BY seq) FILTER (WHERE fresh), '{{}}')
+FROM voided
 WHERE order_id IS NOT NULL
 GROUP BY order_id
 """
@@ -94,6 +101,17 @@ INSERT INTO ledger_entries (id, org_id, order_id, type, amount_cents, fee_cents,
 SELECT gen_random_uuid()::text, %s, x.order_id, 'refund', x.amount, x.fee, x.tax
 FROM unnest(%s::text[], %s::bigint[], %s::bigint[], %s::bigint[]) AS x(order_id, amount, fee, tax)
 WHERE x.amount > 0
+"""
+# One refund row per order that gets `order.refunded` (Arjun, 2026-12-05: the webhook carries
+# `{"refund", "order"}` like a direct refund). Same table and columns as the refund route;
+# amount = what this cancellation pays back for the order; ticket_ids = its tickets voided now
+# (ticket creation order). One statement whatever the event's size.
+_INSERT_REFUNDS = f"""
+INSERT INTO refunds (id, org_id, order_id, amount_cents, ticket_ids)
+SELECT gen_random_uuid()::text, %s, x.order_id, x.amount,
+       ARRAY(SELECT jsonb_array_elements_text(x.ticket_ids))
+FROM jsonb_to_recordset(%s::jsonb) AS x(order_id text, amount bigint, ticket_ids jsonb)
+RETURNING {REFUND_COLUMNS}
 """
 _FREE_SEATS = """
 UPDATE seats SET status = 'available', order_id = NULL
@@ -130,7 +148,11 @@ async def cancel_event_cascade(conn: AsyncConnection, event_row: tuple) -> dict[
     await conn.execute(_LOCK_TYPES, (event_id,))
 
     cur = await conn.execute(_VOID_ALL, (event_id,))
-    owed = {order_id: (amount, fee, tax) for order_id, amount, fee, tax in await cur.fetchall()}
+    owed: dict[str, tuple[int, int, int]] = {}
+    voided_ids: dict[str, list[str]] = {}
+    for order_id, amount, fee, tax, ticket_ids in await cur.fetchall():
+        owed[order_id] = (amount, fee, tax)
+        voided_ids[order_id] = list(ticket_ids)
 
     cur = await conn.execute(_REFUND_PAID, (event_id,))
     refunded_rows = await cur.fetchall()
@@ -141,6 +163,19 @@ async def cancel_event_cascade(conn: AsyncConnection, event_row: tuple) -> dict[
             org_id, owed_ids, [owed[o][0] for o in owed_ids], [owed[o][1] for o in owed_ids],
             [owed[o][2] for o in owed_ids],
         ))
+
+    # The refund objects, for exactly the orders that get `order.refunded`. An order of that set
+    # always has a ticket voided now (paid / partially_refunded = some ticket not void yet); the
+    # filter only guards the table's non-empty ticket_ids CHECK against data made outside the API.
+    refund_of: dict[str, dict[str, Any]] = {}
+    rows = [
+        {"order_id": o, "amount": owed.get(o, (0, 0, 0))[0], "ticket_ids": voided_ids[o]}
+        for o in refunded_ids if voided_ids.get(o)
+    ]
+    if rows:
+        cur = await conn.execute(_INSERT_REFUNDS, (org_id, json.dumps(rows)))
+        for refund_row in await cur.fetchall():
+            refund_of[refund_row[1]] = refund_json(refund_row)  # REFUND_COLUMNS: id, order_id, ...
 
     await conn.execute(_FREE_SEATS, (event_id,))
     await conn.execute(_RESET_COUNTERS, (event_id,))
@@ -154,9 +189,11 @@ async def cancel_event_cascade(conn: AsyncConnection, event_row: tuple) -> dict[
         for order_id, *item in await cur.fetchall():
             items[order_id].append(tuple(item))
         for row in refunded_rows:
+            order = order_json(row, items[row[0]])
+            refund = refund_of.get(row[0])
+            data = {"refund": refund, "order": order} if refund is not None else {"order": order}
             await record_event(
-                conn, org_id=org_id, event_type=ORDER_REFUNDED,
-                data={"order": order_json(row, items[row[0]])},
+                conn, org_id=org_id, event_type=ORDER_REFUNDED, data=data,
                 ticketing_event_id=event_id,
             )
     await record_event(

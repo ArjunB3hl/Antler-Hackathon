@@ -227,6 +227,16 @@ def test_owner_may_leave_when_another_owner_remains(local_api, team):
     assert_error(local_api.send(Request("GET", f"/api/orgs/{org['id']}", headers=owner.auth)), 404, "not_found")
 
 
+def test_demoted_owner_acting_on_a_non_owner_is_403(local_api, team):
+    owner, staff, org = team
+    second = register(local_api)
+    assert add(local_api, owner, org["id"], second.email, "owner").status == 201
+    assert set_role(local_api, second, org["id"], owner.id, "staff").status == 200
+    # The demoted owner is staff now: owner-only actions are 403 (no last-owner case involved).
+    assert_error(set_role(local_api, owner, org["id"], staff.id, "owner"), 403, "forbidden")
+    assert_error(remove(local_api, owner, org["id"], staff.id), 403, "forbidden")
+
+
 def test_remove_errors_and_precedence(local_api, team):
     owner, staff, org = team
     stranger = register(local_api)
@@ -272,9 +282,7 @@ def test_mutual_demotion_race_30_rounds(local_api, send_together, pair):
             Request("PATCH", f"{members_path(org_id)}/{a.id}", {"role": "staff"}, b.auth),
         )
         assert sorted([r1.status, r2.status]) == [200, 409]
-        loser = r1 if r1.status == 409 else r2
-        # The loser was either refused as last owner, or (already demoted) as no longer an owner.
-        assert loser.json()["error"]["code"] in ("last_owner", "forbidden")
+        assert (r1 if r1.status == 409 else r2).json()["error"]["code"] == "last_owner"
         assert_one_owner_left(local_api, a, b, org_id)
 
 
@@ -286,7 +294,8 @@ def test_mutual_removal_race(local_api, send_together, pair):
             Request("DELETE", f"{members_path(org_id)}/{b.id}", headers=a.auth),
             Request("DELETE", f"{members_path(org_id)}/{a.id}", headers=b.auth),
         )
-        assert sorted([r1.status, r2.status]) in ([204, 404], [204, 409])
+        assert sorted([r1.status, r2.status]) == [204, 409]
+        assert (r1 if r1.status == 409 else r2).json()["error"]["code"] == "last_owner"
         assert_one_owner_left(local_api, a, b, org_id)
 
 
@@ -311,6 +320,6 @@ def test_demote_racing_remove(local_api, send_together, pair):
             Request("PATCH", f"{members_path(org_id)}/{b.id}", {"role": "staff"}, a.auth),
             Request("DELETE", f"{members_path(org_id)}/{a.id}", headers=b.auth),
         )
-        assert all(r.status is not None and r.status < 500 for r in (r1, r2))
-        assert sorted([r1.status, r2.status]) in ([200, 403], [204, 404], [200, 409], [204, 409])
+        assert sorted([r1.status, r2.status]) in ([200, 409], [204, 409])
+        assert (r1 if r1.status == 409 else r2).json()["error"]["code"] == "last_owner"
         assert_one_owner_left(local_api, a, b, org_id)

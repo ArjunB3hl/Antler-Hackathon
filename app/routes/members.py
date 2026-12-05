@@ -7,8 +7,10 @@ caller, then the target member), check permission (403), parse the body (400), s
 Concurrency (an org always keeps at least one owner, also when two owners demote or remove
 each other at the same moment): every membership mutation runs in ONE transaction that first
 locks the ORGANIZATION row `FOR NO KEY UPDATE`, which serializes all membership changes of
-that org; then re-reads the caller's role with a plain read (they may have been demoted or
-removed while waiting), then reads the target, counts owners, and writes. The caller's
+that org; then re-reads the caller's role with a plain read, reads the target, applies the
+last-owner rule (409 `last_owner`), and only then the caller's re-read role (404 if removed,
+403 if demoted while waiting), then writes. So the loser of two owners demoting or removing
+each other always gets 409 `last_owner`, as the spec names that case. The caller's
 membership row is deliberately NOT taken FOR SHARE here: two owners acting on each other would
 each hold a share lock the other's UPDATE needs, a deadlock.
 """
@@ -103,15 +105,26 @@ async def _require_target(conn: AsyncConnection, org_id: str, target_id: str) ->
     return row
 
 
-async def _lock_org_as_owner(conn: AsyncConnection, org_id: str, user: dict[str, Any]) -> None:
-    """Inside a transaction: lock the org row, then re-check the caller is still an owner."""
+async def _lock_org(conn: AsyncConnection, org_id: str, user: dict[str, Any]) -> str | None:
+    """Inside a transaction: lock the org row, then re-read the caller's role (None if removed)."""
     await conn.execute(_LOCK_ORG, (org_id,))
     cur = await conn.execute(_CALLER_ROLE, (org_id, user["id"]))
     row = await cur.fetchone()
-    if row is None:
-        raise not_found()  # removed while waiting
-    if row[0] != OWNER:
-        raise forbidden()  # demoted while waiting
+    return row[0] if row else None
+
+
+def _require_owner(caller_role: str | None) -> None:
+    if caller_role is None:
+        raise not_found()  # removed while waiting for the lock
+    if caller_role != OWNER:
+        raise forbidden()  # demoted while waiting for the lock
+
+
+async def _would_remove_last_owner(conn: AsyncConnection, org_id: str, target: tuple) -> bool:
+    if target[4] != OWNER:
+        return False
+    cur = await conn.execute(_OWNER_COUNT, (org_id,))
+    return (await cur.fetchone())[0] <= 1
 
 
 async def list_members(request: Request) -> JSONResponse:
@@ -141,7 +154,7 @@ async def add_member(request: Request) -> JSONResponse:
 
     async with request.app.state.pool.connection() as conn:
         async with conn.transaction():
-            await _lock_org_as_owner(conn, org_id, user)
+            _require_owner(await _lock_org(conn, org_id, user))
             cur = await conn.execute(_USER_BY_KEY, (key,))
             target = await cur.fetchone()
             if target is None:
@@ -167,14 +180,16 @@ async def change_member_role(request: Request) -> JSONResponse:
 
     async with request.app.state.pool.connection() as conn:
         async with conn.transaction():
-            await _lock_org_as_owner(conn, org_id, user)
+            caller_role = await _lock_org(conn, org_id, user)
             target = await _require_target(conn, org_id, target_id)
+            # The last-owner rule is judged before the caller's re-read role: when two owners
+            # demote each other, the second finds itself already demoted, and the spec answers
+            # that request 409 last_owner (not 403).
+            if body.role != OWNER and await _would_remove_last_owner(conn, org_id, target):
+                raise _last_owner()
+            _require_owner(caller_role)
             if target[4] == body.role:
                 return JSONResponse(member_json(target))  # unchanged
-            if target[4] == OWNER:
-                cur = await conn.execute(_OWNER_COUNT, (org_id,))
-                if (await cur.fetchone())[0] <= 1:
-                    raise _last_owner()
             await conn.execute(_UPDATE_ROLE, (body.role, org_id, target_id))
     return JSONResponse(member_json((*target[:4], body.role)))
 
@@ -193,11 +208,10 @@ async def remove_member(request: Request) -> Response:
 
     async with request.app.state.pool.connection() as conn:
         async with conn.transaction():
-            await _lock_org_as_owner(conn, org_id, user)
+            caller_role = await _lock_org(conn, org_id, user)
             target = await _require_target(conn, org_id, target_id)
-            if target[4] == OWNER:
-                cur = await conn.execute(_OWNER_COUNT, (org_id,))
-                if (await cur.fetchone())[0] <= 1:
-                    raise _last_owner()
+            if await _would_remove_last_owner(conn, org_id, target):
+                raise _last_owner()  # before the caller re-check, as for PATCH
+            _require_owner(caller_role)
             await conn.execute(_DELETE_MEMBER, (org_id, target_id))
     return Response(status_code=204)

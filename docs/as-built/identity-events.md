@@ -131,13 +131,12 @@ join. Scope: `me-orgs:{user_id}`.
   then 403 (staff on an owner-only route), then 400 (body), then 409.
 - **At least one owner, also under races.** Every mutation runs in one transaction that first
   locks the ORGANIZATION row `FOR NO KEY UPDATE`, which serializes membership changes per org.
-  It then re-reads the caller's role with a plain read (404 if removed, 403 if demoted while
-  waiting), reads the target, counts owners, and writes. The caller's membership row is never
-  taken `FOR SHARE` here, because two owners acting on each other would deadlock. Two owners
-  demoting each other: one 200, and the other a 409 `last_owner` (or a 403 if it ran second
-  and had itself just been demoted). Two owners removing each other: one 204, the other 404
-  (it was removed first) or 409. An owner may demote or remove themself while another owner
-  remains.
+  It then re-reads the caller's role with a plain read and reads the target. Next comes the
+  last-owner rule (409 `last_owner`), and only then the caller's re-read role (404 if removed,
+  403 if demoted while waiting); then it writes. The caller's membership row is never taken
+  `FOR SHARE` here, because two owners acting on each other would deadlock. Two owners
+  demoting or removing each other: exactly one succeeds and the other gets 409 `last_owner`,
+  as the spec names it. An owner may demote or remove themself while another owner remains.
 - `memberships.seq` (migration `0010_members_seq.sql`, the same number family as
   `0010_public_event_list_index`; the two are independent) backs the cursor and is never
   returned.

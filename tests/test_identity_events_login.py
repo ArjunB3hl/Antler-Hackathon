@@ -78,7 +78,8 @@ def test_login_returns_user_and_a_new_working_token(local_api, user):
     assert set(body) == {"user", "token"}
     assert set(body["user"]) == USER_KEYS
     assert body["user"]["id"] == user.id
-    assert (body["token"] != user.token) is True
+    new_token_differs = body["token"] != user.token  # a bare boolean: a failure prints no token
+    assert new_token_differs
     assert me_status(local_api, body["token"]) == 200
     assert me_status(local_api, user.token) == 200  # the registration session is untouched
 
@@ -86,7 +87,8 @@ def test_login_returns_user_and_a_new_working_token(local_api, user):
 def test_each_login_creates_a_separate_session(local_api, user):
     a = login(local_api, user.email, PASSWORD).json()["token"]
     b = login(local_api, user.email, PASSWORD).json()["token"]
-    assert (a != b) is True
+    tokens_differ = a != b  # a bare boolean: a failure prints no token
+    assert tokens_differ
 
 
 @pytest.mark.parametrize("variant", ["upper", "mixed"])

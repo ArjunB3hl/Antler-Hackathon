@@ -2,7 +2,8 @@
 
 Branch `area-identity-events` (base `7c9bbf3`). Owner of: pagination, login and logout, the
 caller's org list, members, org event list, event detail and PATCH, ticket-type PATCH and the
-public event list. The integrator folds this file into README.md.
+public event list; teams (Addendum A); fees and tax fields, seated ticket types, the seat map
+and the promo-code organizer routes (Addendum B). The integrator folds this file into README.md.
 
 ## Pagination (`app/pagination.py`, migration `0006`)
 
@@ -140,6 +141,68 @@ join. Scope: `me-orgs:{user_id}`.
   sequential case (confirmed by Fable: 404 -> 403 -> 409 order, no reordering). An owner may demote or remove themself while another owner remains.
 - `memberships.seq` (migration `0015_members_seq.sql`; safe to re-apply on a dev volume that
   ran it under its earlier name `0010_members_seq`) backs the cursor and is never returned.
+
+## Teams (Addendum A: `app/teams.py`, `app/routes/teams.py`, migration `0016_teams`)
+
+- Schema: `teams` (org-scoped, `parent_team_id` FK on `(parent_team_id, org_id)`, so a parent is
+  always in the same org), `team_memberships` (`lead` or `member`; FK to the org membership with
+  `ON DELETE CASCADE`, so leaving the org leaves every team), `events.team_id` (FK
+  `(team_id, org_id)`, null = no team). Depth is at most 5 levels.
+- Scope (`load_scope`, one recursive query): an owner covers and leads everything. Staff in no
+  team cover every event. Staff in teams cover events with no team plus the events of every team
+  they belong to and its subtree; they lead the subtrees of the teams where they are `lead`
+  (union of subtrees). `COVERS_SQL` / `LEADS_SQL` apply the same rule in SQL before cursor and
+  limit, with arrays cast `::text[]`.
+- Every private event route (list, detail, PATCH, ticket-type create and PATCH, publish, promo
+  codes) answers 404 for an event the caller does not cover, exactly like an unknown event.
+- Routes: `GET/POST /api/orgs/{o}/teams`, `PATCH/DELETE /api/orgs/{o}/teams/{t}`,
+  `GET/POST /api/orgs/{o}/teams/{t}/members`, `DELETE /api/orgs/{o}/teams/{t}/members/{u}`. Order:
+  401, 404 (org, team, member), 403, 400, 409. A team named in a body (create parent, event
+  create, event move) is resolved (404) and authorized (403) before the other fields are
+  validated (400) (ruling 2). Team members are managed by the owner or a lead of the team or an
+  ancestor. A lead may only add a user who is already in a team of their led subtree (a lead
+  never gives anyone their first team) and may not remove a user's last team of the org (403).
+- Event moves (`PATCH` with `team_id`): the owner, or a lead of both the current and the new team
+  (nobody but the owner leads "no team"), else 403.
+- Locks: team and team-member administration take the ORGANIZATION row `FOR NO KEY UPDATE`.
+  Event create and move take membership `FOR SHARE` -> event -> team row `FOR KEY SHARE`. Team
+  delete takes the organization row -> team row `FOR UPDATE`, then checks emptiness (409
+  `team_not_empty` for child teams or events; a racing event create gives either 204 + 404 or
+  409 + 201, never 5xx; forced-overlap tests in `tests/test_identity_events_teams_f2.py`). Write
+  transactions run in `with_deadlock_retry`.
+- Tests: `tests/test_identity_events_teams.py`, `tests/test_identity_events_teams_f2.py`,
+  `tests/test_identity_events_teams_unit.py`; fixtures for other areas in `tests/team_fixtures.py`.
+
+## Addendum B (identity-events lane: migrations `0019_addendum_b`, `0020_ledger_fee_tax`)
+
+- `0019_addendum_b.sql` is the shared B1 schema, verbatim from the contract (applies over a
+  populated volume; backfills `orders.subtotal_cents`, `tickets.price_paid_cents`, and
+  `refunded_cents` of void tickets). `0020_ledger_fee_tax.sql` adds `ledger_entries.fee_cents` and
+  `tax_cents` (R1.1); the append-only trigger still rejects UPDATE and DELETE.
+- Fees and tax: `fee_cents` (0 to 100,000,000, default 0) on ticket-type create and PATCH;
+  `tax_rate_bps` (0 to 2,500, default 0) on event create and PATCH. Both appear on the private and
+  public objects; an explicit null is 400.
+- Seated ticket types: created with `seats` (1 to 5,000 labels of 1 to 10 ASCII letters, digits or
+  hyphens, unique ignoring case) instead of `quantity`; both or neither is 400. `quantity` = number
+  of seats, `seated: true`. The seats are inserted by one `INSERT ... SELECT unnest(...) WITH
+  ORDINALITY ORDER BY n`, so `seats.seq` (the seat-map order) is the order sent. `PATCH` with
+  `quantity` on a seated type is 400 (before 409 `event_cancelled`); `seats` is not a PATCH field.
+- Seat map `GET /api/events/{e}/ticket-types/{tt}/seats` (no auth): 404 unless the type belongs to
+  that event and the event is published (unknown, draft and cancelled look the same), then
+  pagination 400, then `app.routes.orders.expire_overdue_holds(pool, event_id, [tt_id])`, then one
+  read-only snapshot. Items `{label, status}` in creation order, scope `seats:{tt_id}`. An unseated
+  type answers an empty list.
+- Promo codes (`app/routes/promo_codes.py`), owner and staff, team-scoped:
+  `POST`, `GET` (paginated, creation order, scope `promo-codes:{event_id}`) and `PATCH .../{p}`.
+  Order: 401, org 404, event 404, not covered 404, [PATCH: promo 404], 400, 409. Codes are stored
+  upper case and unique per event (`ON CONFLICT DO NOTHING` -> 409 `promo_code_taken`, also under
+  racing creates). `ticket_type_ids` must name this event's types (else 400); duplicates collapse.
+  PATCH accepts only `max_redemptions`, `ends_at`, `active` (null max = unlimited, null end = no
+  end); under membership `FOR SHARE` -> event `FOR SHARE` -> promo row `FOR NO KEY UPDATE` it
+  judges `ends_at` against the stored `starts_at` (400), then a cancelled event (409
+  `event_cancelled`), then `max_redemptions < redemptions` (409 `max_redemptions_below_used`).
+  These routes never write `redemptions`; there is no delete route.
+- Tests: `tests/test_identity_events_b_fees_seats.py`, `tests/test_identity_events_b_promo.py`.
 
 ## Org-scoped reads in one snapshot (`app/org_reads.py`)
 

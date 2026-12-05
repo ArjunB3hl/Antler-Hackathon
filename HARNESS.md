@@ -1,6 +1,6 @@
 # Gatehouse agent harness
 
-Open this Git repository in both T3 Code chats. Use Fable 5.2 for architecture at high effort. Defensive review runs in read-only T3 children that report to Fable: Hydrogen finishes its current review, then a dedicated Neon High security reviewer takes every later range and fix SHA. Haiku completed Compose boot and health at `34f984f`. From that handoff, Opus 5.5 High owns implementation, tests, documentation and fixes. A separate Opus tester predicts and checks observable behavior independently. Sol 6.2 is the backup writer when Arjun transfers a slice. Each slice has one writer.
+Open this Git repository in both T3 Code chats. Use Fable 5.2 for architecture at high effort. Defensive review is read-only and runs as a native Neon High Antigravity session on Velocity, never as a local Antigravity thread on the Mac; Codex transfers each assignment there and returns the result to Fable. Haiku completed Compose boot and health at `34f984f`. From that handoff, Opus 5.5 High owns implementation, tests, documentation and fixes. A separate Opus tester predicts and checks observable behavior independently. Sol 6.2 is the backup writer when Arjun transfers a slice. Each slice has one writer.
 
 | Files | Purpose |
 | --- | --- |
@@ -21,7 +21,7 @@ Open this Git repository in both T3 Code chats. Use Fable 5.2 for architecture a
 
 ## Handoff
 
-Fable owns **Build First Working API Slice** and is the sole destination for writer, reviewer and judge reports. Fable sends review requests and fix SHAs to the security reviewer child (Hydrogen until its current review ends, then the dedicated Neon High security reviewer) and public-API retests to the independent Neon acceptance child, each with `t3_thread_send`. The Astra route is retired: **Gatehouse API Acceptance Criteria** receives no handoffs, notices, acknowledgements or retries.
+Fable owns **Build First Working API Slice** and is the sole destination for writer, reviewer and judge reports. Every Antigravity process belongs on Velocity. Fable dispatches, retries and messages no local Antigravity thread: for each security range, fix SHA or public-API retest, Fable brings Arjun the exact candidate SHA and scope for approval, and Codex runs the approved Neon session on Velocity and returns the result. The Astra route is retired: **Gatehouse API Acceptance Criteria** receives no handoffs, notices, acknowledgements or retries.
 
 - Fable sends the requirement, exact base and candidate SHAs, review question, and matching local URL when available.
 - The security reviewer replies to Fable with the finding ID, severity, evidence, and what still needs runtime verification. Fable assigns the fix to the owning writer and sends the fix SHA back to the security reviewer.
@@ -32,7 +32,7 @@ The Opus tester observes the identified build through its public API and records
 
 ## Judge findings and retests
 
-Arjun starts Gemini Neon in the separate `judge-rehearsal` folder with the [judge prompt](docs/gemini-judge.md). The judge prepares cases immediately and runs them when Fable identifies the candidate SHA, service URL and ready scope. When a Gemini report arrives outside T3, one copy in Fable’s chat starts triage. Fable handles the handoff to the security reviewer and the writer.
+Arjun starts Gemini Neon in the separate `judge-rehearsal` folder with the [judge prompt](docs/gemini-judge.md). The judge prepares cases immediately. Judge and security runs execute as Neon sessions on Velocity, never on the Mac: Fable brings Arjun the candidate SHA and ready scope, Arjun approves, and Codex runs the session there. When a Gemini report arrives outside T3, one copy in Fable’s chat starts triage. Fable handles the handoff to the security reviewer and the writer.
 
 | What Gemini observes | Who acts next | How the case is resolved |
 | --- | --- | --- |

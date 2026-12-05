@@ -108,10 +108,11 @@ def _db_pay(order_id: str) -> None:
         "UPDATE orders SET status = 'paid', paid_at = now(), expires_at = NULL, card_last4 = '4242' "
         f"WHERE id = '{o}' AND status = 'pending'; "
         "INSERT INTO tickets (id, order_id, event_id, ticket_type_id, holder_email, holder_email_key, "
-        "holder_name, code, price_cents) "
+        "holder_name, code, price_cents, price_paid_cents, fee_cents, tax_cents) "
         "SELECT gen_random_uuid()::text, o.id, o.event_id, i.ticket_type_id, u.email, lower(u.email), "
         "u.name, replace(gen_random_uuid()::text, '-', '') || replace(gen_random_uuid()::text, '-', ''), "
-        "i.unit_price_cents FROM orders o JOIN order_items i ON i.order_id = o.id "
+        "i.unit_price_cents, i.unit_price_cents - i.unit_discount_cents, i.unit_fee_cents, i.unit_tax_cents "
+        "FROM orders o JOIN order_items i ON i.order_id = o.id "
         f"JOIN users u ON u.id = o.user_id CROSS JOIN LATERAL generate_series(1, i.quantity) WHERE o.id = '{o}'; "
         "INSERT INTO ledger_entries (id, org_id, order_id, type, amount_cents) "
         "SELECT gen_random_uuid()::text, e.org_id, o.id, 'payment', o.total_cents "
@@ -135,6 +136,19 @@ class User:
         return headers
 
 
+def why(reply) -> tuple:
+    """A failure message that is safe to print: the status, transport error, elapsed time and
+    the error envelope only (success bodies may carry tokens or ticket codes; never shown)."""
+    envelope = None
+    try:
+        body = reply.json()
+        if isinstance(body, dict) and set(body) == {"error"}:
+            envelope = body["error"]
+    except Exception:
+        pass
+    return (reply.status, getattr(reply, "error", None), round(getattr(reply, "elapsed_ms", 0) or 0), envelope)
+
+
 def assert_error(reply, status: int, code: str) -> None:
     assert reply.status == status, (reply.status, reply.body[:200])
     body = reply.json()
@@ -146,7 +160,7 @@ def register(api) -> User:
     email = f"rw.{uuid.uuid4().hex}@example.test"
     reply = api.send(Request("POST", "/api/auth/register",
                              {"email": email, "password": PASSWORD, "name": "Refund Tester"}))
-    assert reply.status == 201
+    assert reply.status == 201, why(reply)
     data = reply.json()
     return User(data["user"]["id"], email, data["token"])
 
@@ -181,7 +195,7 @@ class Shop:
     def publish(self) -> None:
         reply = self.api.send(Request(
             "POST", f"/api/orgs/{self.org_id}/events/{self.event_id}/publish", headers=self.owner.auth()))
-        assert reply.status == 200
+        assert reply.status == 200, why(reply)
 
     def remaining(self, tt_id: str) -> int:
         reply = self.api.send(Request("GET", f"/api/events/{self.event_id}"))
@@ -193,12 +207,12 @@ def new_shop(api, starts: str = "2030-06-01T19:00", ends: str = "2030-06-01T23:0
     owner = register(api)
     reply = api.send(Request("POST", "/api/orgs",
                              {"name": "Refund Shop", "slug": f"rw-{uuid.uuid4().hex[:16]}"}, owner.auth()))
-    assert reply.status == 201
+    assert reply.status == 201, why(reply)
     org_id = reply.json()["org"]["id"]
     reply = api.send(Request("POST", f"/api/orgs/{org_id}/events", {
         "title": "Show", "timezone": "UTC", "starts_at_local": starts, "ends_at_local": ends,
     }, owner.auth()))
-    assert reply.status == 201
+    assert reply.status == 201, why(reply)
     return Shop(api, owner, org_id, reply.json()["event"]["id"])
 
 
@@ -294,3 +308,23 @@ def team_event(api, shop: Shop, team_id: str | None, quantity: int = 10, price: 
     reply = api.send(Request("POST", f"/api/orgs/{shop.org_id}/events/{event_id}/publish", headers=shop.owner.auth()))
     assert reply.status == 200
     return event_id, tt
+
+
+# --- Addendum B: durable refunded_cents ------------------------------------------------------
+
+
+def assert_refunds_match_ledger(org_id: str) -> int:
+    """sum(tickets.refunded_cents over void tickets) == sum(refund ledger entries), for one org.
+
+    Returns the common total. Both sides are read in ONE statement (one snapshot).
+    """
+    o = checked(org_id)
+    out = psql(
+        "SELECT (SELECT coalesce(sum(t.refunded_cents), 0) FROM tickets t JOIN events e "
+        f"ON e.id = t.event_id WHERE e.org_id = '{o}' AND t.status = 'void'), "
+        "(SELECT coalesce(sum(amount_cents), 0) FROM ledger_entries "
+        f"WHERE org_id = '{o}' AND type = 'refund')"
+    )
+    tickets, entries = (int(x) for x in out.split("|"))
+    assert tickets == entries, (tickets, entries)
+    return tickets

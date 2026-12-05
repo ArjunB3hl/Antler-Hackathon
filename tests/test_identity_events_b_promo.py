@@ -341,3 +341,17 @@ def test_db_assisted_patch_waits_on_the_promo_row_lock(local_api, ctx, db_sql):
     finally:
         holder.release()
     assert reply.status == 200 and reply.json()["promo_code"]["max_redemptions"] == 4
+
+
+def test_many_unknown_ticket_type_ids_answer_400_promptly(local_api, ctx):
+    """5,000 distinct well-formed ids (none of this event): 400, without a worker stall."""
+    import time
+    import uuid
+
+    ids = [str(uuid.uuid4()) for _ in range(5000)] + [ctx.tt]
+    started = time.monotonic()
+    reply = create(local_api, ctx, ticket_type_ids=ids)
+    assert_error(reply, 400, "validation_error")
+    assert time.monotonic() - started < 5  # the harness timeout; the bound asserted is "no stall"
+    walked, _ = walk(local_api, ctx.path(), ctx.owner.auth)
+    assert walked == []

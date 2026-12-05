@@ -10,6 +10,8 @@ Fable leads architecture in the Claude chat. From the selected rule, propose the
 
 Astra leads defensive security review in the Codex chat. Review Fable’s proposed boundary and the resulting patch. Trace who may act on which resource, where the server enforces that rule, and which durable effects a rejected or repeated action may produce. Apply the payment-review skill when money or credits are involved. Return findings against the exact commit with code or test evidence, any gaps, and a remediation for each finding.
 
+Fable and Astra use their existing T3 chats to send exact-commit review requests, findings and fix SHAs directly to each other. Fable coordinates the writer and retest. Escalate unresolved product decisions, missing host input and approval requests to Arjun. Follow the [handoff procedure](HARNESS.md#handoff).
+
 Fable assigns all remaining implementation, tests, documentation and fixes to the named Opus 5.5 High `writer`. Keep the writer and acceptance tester in separate threads. Astra reviews the returned diff. Sol remains available as the Codex `builder` when Arjun assigns it a slice. Give each slice one writer and hand over the current diff before transferring ownership. Fable delegates independent acceptance checks to the named Opus `tester`. Give Opus only the original rule and Arjun’s settled decisions for its prediction. Afterward give it the build reference and disposable fixtures for observation.
 
 ### T3 subagent speed
@@ -31,7 +33,7 @@ Take one requirement at a time. Arjun owns any interpretation that changes an ob
 
 The assigned writer owns app code, migrations, committed tests and accompanying documentation. Build one working path from the public entry point to durable state. Hand Fable the requirement ID, commit, local URL and disposable fixture identities. Keep that running build fixed until Claude finishes the observation.
 
-Opus predicts the result before seeing design notes, implementation or builder tests. On the identified build, Opus uses the running app and reports the expected result, observed state and replay steps to Fable. Arjun signs off or sends the evidence to Fable for a fix.
+Opus predicts the result before seeing design notes, implementation or builder tests. On the identified build, Opus uses the running app and reports the expected result, observed state and replay steps to Fable. Fable routes observed defects to the writer and requests an independent retest. Arjun retains submission sign-off.
 
 At the twist, identify a changed outcome and an earlier behavior that still applies. At submission, check the exact public-facing instructions from a clean clone with `docker compose up`. Preserve both session logs with sensitive values redacted.
 

@@ -21,16 +21,23 @@ Open this Git repository in both T3 Code chats. Use Fable 5.2 for architecture a
 
 ## Handoff
 
-Arjun relays the design and build reference between chats. The Opus tester observes the identified build through its public API and records actual responses plus a fresh read of durable state. The Opus writer addresses review findings. On an addendum, retain its exact text, identify which prior behavior changes and check one affected case plus one unchanged case. Keep private runtime logs and fixture credentials out of published evidence.
+Fable and Astra communicate directly in the existing T3 chats. Fable owns **Build First Working API Slice** and Astra owns **Gatehouse API Acceptance Criteria**. Each uses `t3_thread_send` to the other chat. Resolve the peer by its project and title if the thread ID changes.
+
+- Fable sends the requirement, exact base and candidate SHAs, review question, and matching local URL when available.
+- Astra replies to Fable with the finding ID, severity, evidence, and what still needs runtime verification. Fable assigns the fix to the owning writer and sends the fix SHA back to Astra.
+- Keep one handoff per finding and candidate. A queued message is awaiting delivery. Reopen a closed finding when new evidence changes the outcome.
+- Fable gives Arjun a short update for a verified milestone or material blocker. Bring him in for a product choice with two observable outcomes, a missing host addendum, or an action requiring his approval.
+
+The Opus tester observes the identified build through its public API and records actual responses plus a fresh read of durable state. The Opus writer addresses review findings. On an addendum, retain its exact text, identify which prior behavior changes and check one affected case plus one unchanged case. Keep private runtime logs and fixture credentials out of published evidence.
 
 ## Judge findings and retests
 
-Arjun starts Gemini Neon in the separate `judge-rehearsal` folder with the [judge prompt](docs/gemini-judge.md). The judge prepares cases immediately and runs them when Fable identifies the candidate SHA, service URL and ready scope. Arjun relays findings and fix handoffs between chats.
+Arjun starts Gemini Neon in the separate `judge-rehearsal` folder with the [judge prompt](docs/gemini-judge.md). The judge prepares cases immediately and runs them when Fable identifies the candidate SHA, service URL and ready scope. When a Gemini report arrives outside T3, one copy in Fable’s chat starts triage. Fable handles the handoff to Astra and the writer.
 
 | What Gemini observes | Who acts next | How the case is resolved |
 | --- | --- | --- |
 | A documented rule fails on a known build | Fable triages. The Opus writer adds a regression check, fixes the cause and returns the fix SHA. | Gemini reruns the original case on the matching build and records the before and after results. |
-| Possible tenant exposure, secret disclosure or duplicate financial effect | Arjun relays the redacted evidence to Fable and Astra immediately. Astra checks the committed code and reviews the writer’s fix. | Gemini verifies the public outcome and relevant durable state. Astra reports any remaining code-level concern. |
+| Possible tenant exposure, secret disclosure or duplicate financial effect | Fable sends the redacted evidence directly to Astra immediately. Astra checks the committed code and reviews the writer’s fix. | Gemini verifies the public outcome and relevant durable state. Astra reports any remaining code-level concern. |
 | Wrong build, unavailable service or broken judge fixture | Fable checks deployment identity and readiness. Gemini repairs its own fixture or expectation when warranted by the spec. | Preserve the original observation, identify what changed and rerun. A verified cold boot that misses the published deadline is a product failure. |
 | The spec allows two results | Arjun decides and records the interpretation. | Gemini updates the case with the decision or later addendum, then reruns it. |
 

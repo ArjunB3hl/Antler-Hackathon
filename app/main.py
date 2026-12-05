@@ -10,6 +10,7 @@ uvicorn), SecurityHeaders, then Starlette with its routes and error handlers.
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import logging
 import time
@@ -22,11 +23,13 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 from app.config import load_settings
 from app.db import conninfo_for, create_pool
 from app.errors import EXCEPTION_HANDLERS, error_response
+from app.expiry import start_expiry_sweep
 from app.logging_setup import access_line, new_error_id, safe_method
 from app.pagination import load_cursor_key
 from app.route_labels import SCOPE_KEY, resolve_route_template, route_label
 from app.routes import api_routes
 from app.security import create_dummy_hash, create_hash_limiter
+from app.webhooks.delivery import start_delivery_worker
 
 access_log = logging.getLogger("gatehouse.access")
 error_log = logging.getLogger("gatehouse.errors")
@@ -45,10 +48,21 @@ async def lifespan(app: Starlette) -> AsyncIterator[None]:
     app.state.hash_limiter = create_hash_limiter()
     app.state.cursor_key = await load_cursor_key(pool)  # None -> loaded on first use
     app.state.dummy_password_hash = await create_dummy_hash(app.state.hash_limiter)
+    app.state.expiry_sweep = start_expiry_sweep(pool)  # stops by itself once the pool closes
+    app.state.webhook_worker = start_delivery_worker()  # own pool; cancelled at shutdown
     try:
         yield
     finally:
-        await pool.close()
+        # Stop this worker's background tasks before closing the pool they use.
+        # gather(return_exceptions=True) waits for both even if one already died
+        # with another exception, and the pool closes whatever happens.
+        tasks = (app.state.webhook_worker, app.state.expiry_sweep)
+        try:
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+        finally:
+            await pool.close()
 
 
 class SecurityHeaders:

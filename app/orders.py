@@ -14,6 +14,8 @@ ORDER_COLUMNS = (
     "id, user_id, event_id, status, total_cents, expires_at, card_last4, paid_at, created_at"
 )
 _ORDER_KEYS = tuple(c.strip() for c in ORDER_COLUMNS.split(","))
+# The same columns qualified with `o.`, for queries that join orders to events.
+ORDER_COLUMNS_O = ", ".join(f"o.{c}" for c in _ORDER_KEYS)
 
 TICKET_COLUMNS = (
     "id, order_id, event_id, ticket_type_id, holder_email, holder_name, code, status, "

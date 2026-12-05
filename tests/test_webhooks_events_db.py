@@ -79,7 +79,8 @@ def test_db_assisted_fan_out_reaches_only_live_subscribed_webhooks_of_the_org(lo
     assert TIMESTAMP_RE.fullmatch(parsed["created_at"])
     assert parsed["data"] == {"order": {"id": "o-1", "total_cents": 5000, "status": "paid",
                                         "tickets": [{"id": "t-1", "holder_email": "a@b.test"}]}}
-    assert '"code"' not in body
+    code_stored = '"code"' in body
+    assert not code_stored, "a code key was stored"
 
     assert _deliveries(org) == [(subscribed, event_id)]
     assert _events(other_org) == []
@@ -134,20 +135,36 @@ def test_db_assisted_fifty_concurrent_producers_give_one_delivery_per_webhook_pe
     org = create_org(local_api, owner)
     first = insert_webhook(org, ["ticket.checked_in"])
     second = insert_webhook(org, ["ticket.checked_in", "order.paid"])
+    # 50 producers race through 20 direct connections: the stack's own pools already hold
+    # most of Postgres's max_connections (100), so 50 extra connections would be refused.
     script = '''
-async def one(i, start):
-    async with await psycopg.AsyncConnection.connect(CONNINFO) as conn:
-        await start.wait()
-        async with conn.transaction():
-            await record_event(conn, org_id=PARAMS["org_id"], event_type="ticket.checked_in",
-                               data={"ticket": {"id": f"t-{i}", "code": "never-sent"}})
+CONNECTIONS = 20
 
 async def main():
+    conns = [await psycopg.AsyncConnection.connect(CONNINFO) for _ in range(CONNECTIONS)]
+    free = asyncio.Queue()
+    for c in conns:
+        free.put_nowait(c)
     start = asyncio.Event()
-    tasks = [asyncio.create_task(one(i, start)) for i in range(50)]
-    await asyncio.sleep(1.0)
-    start.set()
-    results = await asyncio.gather(*tasks, return_exceptions=True)
+
+    async def one(i):
+        await start.wait()
+        conn = await free.get()
+        try:
+            async with conn.transaction():
+                await record_event(conn, org_id=PARAMS["org_id"], event_type="ticket.checked_in",
+                                   data={"ticket": {"id": f"t-{i}", "code": "never-sent"}})
+        finally:
+            free.put_nowait(conn)
+
+    try:
+        tasks = [asyncio.create_task(one(i)) for i in range(50)]
+        await asyncio.sleep(0.5)
+        start.set()
+        results = await asyncio.gather(*tasks, return_exceptions=True)
+    finally:
+        for c in conns:
+            await c.close()
     print(json.dumps({"failures": sum(1 for r in results if isinstance(r, BaseException))}))
 asyncio.run(main())
 '''
@@ -155,7 +172,8 @@ asyncio.run(main())
     events = _events(org)
     assert len(events) == 50
     assert len({e[0] for e in events}) == 50
-    assert all('"code"' not in e[2] for e in events)
+    code_stored = any('"code"' in e[2] for e in events)
+    assert not code_stored, "a code key was stored"
     deliveries = _deliveries(org)
     assert len(deliveries) == 100
     assert len(set(deliveries)) == 100

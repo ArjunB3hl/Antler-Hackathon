@@ -4,7 +4,26 @@ Gatehouse is the backend API for a multi-tenant event ticketing platform. Organi
 
 The [edited build chat](docs/build-chat.md) follows the team’s decisions through both addenda, including an independent retest, an order-list benchmark, and the refund webhook the host can observe.
 
-**Start here in T3 Code (build kickoff, historical).** Open this repository, choose Claude Fable 5.2 at high effort, and paste the [Fable kickoff prompt](HARNESS.md#fable-kickoff-prompt). The first handoff is a running API with a persistent user that survives a Compose restart.
+## How Gatehouse handles a booking
+
+A request to `http://localhost:8080/api` reaches one of four stateless Starlette workers. Each worker uses its own connection pool to the same PostgreSQL database. For organizer routes the server checks the caller’s organization, role, and team scope. For buyer routes it checks the caller’s relationship to the order or ticket. [Runtime contract](#runtime-contract) · [Route handlers](app/routes/) · [Team rules](event/addendum-a-teams.md)
+
+At checkout, PostgreSQL commits the order and its lines together with the inventory holds, any seat and promo reservations, the per-ticket price snapshot, and the successful idempotency result. If a requested seat is taken, the transaction leaves the rest of the basket available. A retry with the same buyer, key, and equivalent basket receives the original order. Payment uses the stored total. When a payment generates a webhook, Gatehouse records the notification in the payment transaction. A worker delivers it after commit and can retry if the receiver is unavailable. [Checkout design](docs/as-built/orders-addendum-b.md) · [Webhook delivery](docs/as-built/webhooks.md)
+
+## How the test and agent harness works
+
+The pytest harness sends HTTP requests to a running API. Its two-client helper opens separate connections and releases both callers together. Tests check each response and then read the resulting state through the API. For example, two buyers request seat `A1` with different idempotency keys. The test expects one `201` and one `409 seat_unavailable`, then reads the seat map and remaining inventory. Only `A1` should be held, and the other two seats should still be available. [HTTP helpers](docs/test-harness.md) · [Seat race test](tests/test_orders_addendum_b.py)
+
+To run that case from the repository root, start the service with `docker compose up`. In a second terminal, once `curl -fsS http://localhost:8080/api/health` returns `{"status":"ok"}`, run:
+
+```sh
+python3 -m venv .venv
+.venv/bin/python -m pip install -r requirements.txt -r requirements-test.txt
+APP_BASE_URL=http://127.0.0.1:8080 .venv/bin/python -m pytest -q \
+  tests/test_orders_addendum_b.py::test_two_buyers_racing_for_the_same_seat_one_wins_one_gets_seat_unavailable
+```
+
+Fable coordinates the writers. An independent tester derives expected behavior from the spec and checks a named commit against its running API. When a result differs, the tester reports the request, expected response, actual response, and a fresh read of the affected state. The writer adds a regression and fixes the defect. The tester repeats the original case with fresh fixtures before closing it. Arjun settles ambiguities that change an observable result. [Agent handoff](HARNESS.md#handoff) · [Finding and retest workflow](HARNESS.md#judge-findings-and-retests) · [Decision register](DECISIONS.md)
 
 ## Integration status
 
@@ -165,7 +184,7 @@ From the repo root, using Python 3.11 or newer:
 
 ```sh
 python3 -m venv .venv
-.venv/bin/python -m pip install -r requirements-test.txt
+.venv/bin/python -m pip install -r requirements.txt -r requirements-test.txt
 .venv/bin/python -m pytest -q tests/test_harness.py
 ```
 

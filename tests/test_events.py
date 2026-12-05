@@ -10,28 +10,24 @@ Database-assisted tests (named `test_db_assisted_*`) write directly to Postgres 
 `docker compose exec db psql`, for states the API cannot reach yet in this step
 (a staff membership, a cancelled event). The compose command comes from the
 GATEHOUSE_COMPOSE environment variable (for example
-`docker compose -p gatehouse-s2 -f docker-compose.yml -f override.yml`). When
-GATEHOUSE_COMPOSE is unset, plain `docker compose` is used only if APP_BASE_URL is
-also unset (the default stack on port 8080); otherwise those tests are skipped,
-so they can never write into a stack other than the one under test.
+`docker compose -p myproject -f docker-compose.yml -f override.yml`). There is no
+default: when GATEHOUSE_COMPOSE is unset those tests are skipped (see tests/db_assist.py).
 """
 
 from __future__ import annotations
 
-import os
 import re
-import shlex
-import subprocess
 import uuid
 from dataclasses import dataclass, field
-from pathlib import Path
 
 import pytest
 
+from tests.db_assist import checked, db_sql, require_app_base_url  # noqa: F401  (db_sql is a fixture)
 from tests.http_harness import Request
 
+require_app_base_url()
+
 PASSWORD = "correct horse battery"
-REPO_ROOT = Path(__file__).resolve().parents[1]
 UUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 
 EVENT_KEYS = {
@@ -155,39 +151,6 @@ def setup(local_api, owner) -> Setup:
 # --- database-assisted fixtures -------------------------------------------------------
 
 
-def _compose_prefix() -> list[str] | None:
-    raw = os.environ.get("GATEHOUSE_COMPOSE", "").strip()
-    if raw:
-        return shlex.split(raw)
-    if "APP_BASE_URL" not in os.environ:
-        return ["docker", "compose"]
-    return None
-
-
-@pytest.fixture
-def db_sql():
-    """Run one SQL statement in the stack's database. Only ids matching UUID_RE are interpolated."""
-    prefix = _compose_prefix()
-    if prefix is None:
-        pytest.skip("database-assisted: set GATEHOUSE_COMPOSE to the compose command of the stack under test")
-
-    def run(sql: str) -> str:
-        result = subprocess.run(
-            [*prefix, "exec", "-T", "db", "psql", "-U", "gatehouse", "-d", "gatehouse",
-             "-v", "ON_ERROR_STOP=1", "-qAt", "-c", sql],
-            cwd=REPO_ROOT, capture_output=True, text=True, timeout=60,
-        )
-        assert result.returncode == 0, "psql failed"
-        return result.stdout.strip()
-
-    return run
-
-
-def _checked(value: str) -> str:
-    assert UUID_RE.fullmatch(value)
-    return value
-
-
 @pytest.fixture
 def make_staff(db_sql):
     """Database-assisted: insert a staff membership (the member routes are not built yet)."""
@@ -195,7 +158,7 @@ def make_staff(db_sql):
     def make(org_id: str, user: User) -> None:
         db_sql(
             "INSERT INTO memberships (org_id, user_id, role) "
-            f"VALUES ('{_checked(org_id)}', '{_checked(user.id)}', 'staff')"
+            f"VALUES ('{checked(org_id)}', '{checked(user.id)}', 'staff')"
         )
 
     return make
@@ -206,7 +169,7 @@ def cancel_in_db(db_sql):
     """Database-assisted: mark an event cancelled (the cancel route is not built yet)."""
 
     def cancel(event_id: str) -> None:
-        db_sql(f"UPDATE events SET status = 'cancelled' WHERE id = '{_checked(event_id)}'")
+        db_sql(f"UPDATE events SET status = 'cancelled' WHERE id = '{checked(event_id)}'")
 
     return cancel
 

@@ -9,3 +9,5 @@ __pycache__
 .codex
 .agents
 .env*
+**/__pycache__
+**/*.pyc

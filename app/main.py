@@ -41,6 +41,7 @@ async def lifespan(app: Starlette) -> AsyncIterator[None]:
     pool = create_pool(conninfo_for(SETTINGS.database))
     await pool.open(wait=False)
     app.state.pool = pool
+    app.state.settings = SETTINGS
     app.state.hash_limiter = create_hash_limiter()
     app.state.cursor_key = await load_cursor_key(pool)  # None -> loaded on first use
     app.state.dummy_password_hash = await create_dummy_hash(app.state.hash_limiter)

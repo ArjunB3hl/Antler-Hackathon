@@ -13,6 +13,7 @@ from app.routes.health import health
 from app.routes.orders import ORDER_ROUTES
 from app.routes.identity_events import IDENTITY_EVENTS_ROUTES
 from app.routes.orgs import create_org, get_org
+from app.routes.refunds_waitlist import REFUNDS_WAITLIST_ROUTES
 
 api_routes = [
     Route("/health", health, methods=["GET"]),
@@ -26,4 +27,5 @@ api_routes = [
     Route("/events/{event_id}", public_event, methods=["GET"]),
     *ORDER_ROUTES,
     *IDENTITY_EVENTS_ROUTES,
+    *REFUNDS_WAITLIST_ROUTES,
 ]

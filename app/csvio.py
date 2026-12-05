@@ -25,7 +25,7 @@ from app.routes.auth import _check_email, _check_name
 MAX_IMPORT_BYTES = 1_048_576
 MAX_IMPORT_ROWS = 1_000
 IMPORT_COLUMNS = ("email", "name", "ticket_type")
-EXPORT_COLUMNS = ("ticket_id", "email", "name", "ticket_type", "status", "checked_in_at")
+EXPORT_COLUMNS = ("ticket_id", "email", "name", "ticket_type", "seat", "status", "checked_in_at")
 
 _FORMULA_STARTS = ("=", "+", "-", "@", "\t", "\r")
 

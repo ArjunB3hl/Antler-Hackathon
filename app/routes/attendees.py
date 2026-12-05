@@ -58,10 +58,9 @@ MAX_QUERY_LENGTH = 200
 
 
 def attendee_json(row: tuple) -> dict:
-    """A ticket as the attendee list shows it: the ticket object without its code."""
-    ticket = ticket_json(row)
-    del ticket["code"]
-    return ticket
+    """A ticket as the attendee list shows it: the ticket object (current holder, seat)
+    without its code."""
+    return ticket_json(row, include_code=False)
 
 
 # --- SQL -----------------------------------------------------------------------------
@@ -88,14 +87,14 @@ LIMIT %s
 """
 
 _EXPORT = """
-SELECT t.id, t.holder_email, t.holder_name, tt.name, t.status, t.checked_in_at
+SELECT t.id, t.holder_email, t.holder_name, tt.name, t.seat_label, t.status, t.checked_in_at
 FROM tickets t
 JOIN ticket_types tt ON tt.id = t.ticket_type_id AND tt.event_id = t.event_id
 WHERE t.event_id = (SELECT %s::text)
 ORDER BY t.event_id, t.seq
 """
 
-_TICKET_TYPE_NAMES = "SELECT id, name FROM ticket_types WHERE event_id = %s"
+_TICKET_TYPE_NAMES = "SELECT id, name, seated FROM ticket_types WHERE event_id = %s"
 _LOCK_TICKET_TYPES = """
 SELECT id, quantity - sold - held FROM ticket_types
 WHERE id = ANY(%s) AND event_id = %s
@@ -105,8 +104,8 @@ FOR NO KEY UPDATE
 _ADD_SOLD = "UPDATE ticket_types SET sold = sold + %s WHERE id = %s"
 _INSERT_TICKET = """
 INSERT INTO tickets (id, order_id, event_id, ticket_type_id, holder_email, holder_email_key,
-                     holder_name, code, price_cents)
-VALUES (%s, NULL, %s, %s, %s, %s, %s, %s, 0)
+                     holder_name, code, price_cents, price_paid_cents, fee_cents, tax_cents)
+VALUES (%s, NULL, %s, %s, %s, %s, %s, %s, 0, 0, 0, 0)
 """
 
 
@@ -186,10 +185,10 @@ async def export_attendees(request: Request) -> Response:
             rows = await cur.fetchall()
     text = export_csv(
         (
-            ticket_id, email, name, ticket_type, status,
+            ticket_id, email, name, ticket_type, seat or "", status,
             format_timestamp(checked_in_at) if checked_in_at is not None else "",
         )
-        for ticket_id, email, name, ticket_type, status, checked_in_at in rows
+        for ticket_id, email, name, ticket_type, seat, status, checked_in_at in rows
     )
     return Response(
         text.encode("utf-8"),
@@ -201,12 +200,16 @@ async def export_attendees(request: Request) -> Response:
 # --- import --------------------------------------------------------------------------
 
 
-async def _ticket_type_ids_by_name(conn, event_id: str) -> dict[str, list[str]]:
+async def _ticket_types_by_name(conn, event_id: str) -> tuple[dict[str, list[str]], set[str]]:
+    """Ticket-type ids of the event by exact name, and the ids of the seated ones."""
     cur = await conn.execute(_TICKET_TYPE_NAMES, (event_id,))
     ids_by_name: dict[str, list[str]] = {}
-    for type_id, name in await cur.fetchall():
+    seated: set[str] = set()
+    for type_id, name, is_seated in await cur.fetchall():
         ids_by_name.setdefault(name, []).append(type_id)
-    return ids_by_name
+        if is_seated:
+            seated.add(type_id)
+    return ids_by_name, seated
 
 
 async def import_attendees(request: Request) -> JSONResponse:
@@ -218,11 +221,12 @@ async def import_attendees(request: Request) -> JSONResponse:
     # The ticket types this upload would consume (unique name matches only), then their
     # overdue holds drained exactly as create-order does, before the import transaction.
     async with pool.connection() as conn:
-        ids_by_name = await _ticket_type_ids_by_name(conn, event_id)
+        ids_by_name, seated = await _ticket_types_by_name(conn, event_id)
     needed_ids = sorted({
         ids_by_name[row.ticket_type][0]
         for row in parsed.rows
         if len(ids_by_name.get(row.ticket_type, ())) == 1
+        and ids_by_name[row.ticket_type][0] not in seated
     })
     if needed_ids:
         await expire_overdue_holds(pool, event_id, needed_ids)
@@ -234,7 +238,7 @@ async def import_attendees(request: Request) -> JSONResponse:
             if status == "cancelled":
                 raise ApiError(409, "event_cancelled", "The event is cancelled")
 
-            ids_by_name = await _ticket_type_ids_by_name(conn, event_id)
+            ids_by_name, seated = await _ticket_types_by_name(conn, event_id)
 
             errors = list(parsed.errors)
             accepted: list[tuple[str, object]] = []  # (ticket_type_id, row)
@@ -244,6 +248,8 @@ async def import_attendees(request: Request) -> JSONResponse:
                     errors.append({"row": row.number, "reason": "ticket_type is not a ticket type of this event"})
                 elif len(matches) > 1:
                     errors.append({"row": row.number, "reason": "ticket_type matches more than one ticket type"})
+                elif matches[0] in seated:
+                    errors.append({"row": row.number, "reason": "ticket_type is seated; seated tickets cannot be imported"})
                 else:
                     accepted.append((matches[0], row))
             errors.sort(key=lambda e: e["row"])

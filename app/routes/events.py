@@ -24,8 +24,9 @@ from app.auth import authenticate
 from app.errors import ApiError
 from app.http import StrictBody, format_timestamp, read_json_object
 from app.org_reads import member_snapshot
-from app.orgs import ANY_ROLE, not_found, require_member
+from app.orgs import ANY_ROLE, forbidden, not_found, require_member
 from app.pagination import finish_page, read_page
+from app.teams import COVERS_SQL, load_scope, require_team_in_org
 from app.timeutil import TimeInputError, event_instants, parse_instant
 from app.validation import (
     Description,
@@ -45,7 +46,7 @@ EDITORS = ANY_ROLE
 
 EVENT_COLUMNS = (
     "id, org_id, title, description, timezone, starts_at_local, ends_at_local, "
-    "starts_at, ends_at, status, created_at, has_cover"
+    "starts_at, ends_at, status, created_at, has_cover, team_id"
 )
 _EVENT_KEYS = tuple(c.strip() for c in EVENT_COLUMNS.split(","))
 
@@ -79,6 +80,7 @@ def event_json(row: tuple) -> dict[str, Any]:
         "ends_at": format_timestamp(e["ends_at"]),
         "status": e["status"],
         "cover_url": f"/api/events/{e['id']}/cover" if e["has_cover"] else None,
+        "team_id": e["team_id"],
         "created_at": format_timestamp(e["created_at"]),
     }
 
@@ -109,6 +111,8 @@ class CreateEventBody(StrictBody):
     timezone: TimeZoneName
     starts_at_local: LocalTime
     ends_at_local: LocalTime
+    # Addendum A: optional; null or omitted means "no team". Checked in the handler.
+    team_id: str | None = None
 
 
 class CreateTicketTypeBody(StrictBody):
@@ -154,8 +158,8 @@ _LOCK_EVENT = f"SELECT {EVENT_COLUMNS} FROM events WHERE id = %s AND org_id = %s
 
 _INSERT_EVENT = f"""
 INSERT INTO events (id, org_id, title, description, timezone,
-                    starts_at_local, ends_at_local, starts_at, ends_at)
-VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+                    starts_at_local, ends_at_local, starts_at, ends_at, team_id)
+VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
 RETURNING {EVENT_COLUMNS}
 """
 
@@ -223,12 +227,19 @@ async def create_event(request: Request) -> JSONResponse:
 
     async with request.app.state.pool.connection() as conn:
         async with conn.transaction():
-            await require_member(conn, org_id, user, EDITORS, lock=True)
+            role = await require_member(conn, org_id, user, EDITORS, lock=True)
+            if body.team_id is not None:
+                # Addendum A: a team of this org (else 404); staff in teams may only pick a
+                # team whose events they would cover (else 403); staff in no team, any team.
+                await require_team_in_org(conn, body.team_id, org_id)
+                scope = await load_scope(conn, org_id, user["id"], role)
+                if not scope.covers(body.team_id):
+                    raise forbidden()
             cur = await conn.execute(
                 _INSERT_EVENT,
                 (
                     str(uuid.uuid4()), org_id, body.title, body.description, body.timezone,
-                    body.starts_at_local, body.ends_at_local, starts_at, ends_at,
+                    body.starts_at_local, body.ends_at_local, starts_at, ends_at, body.team_id,
                 ),
             )
             row = await cur.fetchone()
@@ -337,8 +348,10 @@ class PatchTicketTypeBody(StrictBody):
 _EVENT_FIELDS = ("title", "description", "timezone", "starts_at_local", "ends_at_local")
 _TICKET_TYPE_FIELDS = ("name", "price_cents", "quantity", "max_per_order", "sales_start", "sales_end")
 
+# Addendum A: the caller's team scope is applied in SQL, before cursor and limit.
 _ORG_EVENTS_PAGE = (
-    f"SELECT {EVENT_COLUMNS}, seq FROM events WHERE org_id = %s AND seq > %s ORDER BY seq LIMIT %s"
+    f"SELECT {EVENT_COLUMNS}, seq FROM events WHERE org_id = %s "
+    f"AND {COVERS_SQL.format(col='team_id')} AND seq > %s ORDER BY seq LIMIT %s"
 )
 _ORG_EVENT = f"SELECT {EVENT_COLUMNS} FROM events WHERE id = %s AND org_id = %s"
 _PUBLIC_EVENTS_PAGE = (
@@ -398,10 +411,13 @@ def _parse_bound(name: str, value: str | None) -> datetime | None:
 async def list_org_events(request: Request) -> JSONResponse:
     user = await authenticate(request)
     org_id = request.path_params["org_id"]
-    async with member_snapshot(request, org_id, user) as (conn, _role):
+    async with member_snapshot(request, org_id, user) as (conn, role):
         scope = f"org-events:{org_id}"
         page = read_page(request, scope)
-        cur = await conn.execute(_ORG_EVENTS_PAGE, (org_id, page.after, page.limit + 1))
+        teams = await load_scope(conn, org_id, user["id"], role)
+        cur = await conn.execute(
+            _ORG_EVENTS_PAGE, (org_id, *teams.cover_filter(), page.after, page.limit + 1)
+        )
         rows = await cur.fetchall()
     return JSONResponse(
         finish_page(request, scope, page, rows, seq_of=lambda r: r[-1], to_json=event_json)
@@ -412,13 +428,16 @@ async def get_org_event(request: Request) -> JSONResponse:
     user = await authenticate(request)
     org_id = request.path_params["org_id"]
     event_id = request.path_params["event_id"]
-    async with member_snapshot(request, org_id, user) as (conn, _role):
+    async with member_snapshot(request, org_id, user) as (conn, role):
         if not is_well_formed_id(event_id):
             raise not_found()
         cur = await conn.execute(_ORG_EVENT, (event_id, org_id))
         event = await cur.fetchone()
         if event is None:
             raise not_found()
+        teams = await load_scope(conn, org_id, user["id"], role)
+        if not teams.covers(_event_value(event, "team_id")):
+            raise not_found()  # Addendum A rule 8: an event the caller does not cover is 404
         cur = await conn.execute(_TICKET_TYPES_OF_EVENT, (event_id,))
         ticket_types = await cur.fetchall()
     return JSONResponse(

@@ -27,6 +27,7 @@ from app.http import StrictBody, format_timestamp, read_json_dict, read_json_obj
 from app.org_reads import member_snapshot
 from app.orgs import ANY_ROLE, forbidden, not_found, require_member
 from app.pagination import finish_page, read_page
+from app.routes.orders import expire_overdue_holds
 from app.teams import COVERS_SQL, TeamScope, load_scope, require_team_in_org
 from app.txretry import with_deadlock_retry
 from app.timeutil import TimeInputError, event_instants, parse_instant
@@ -35,8 +36,11 @@ from app.validation import (
     Label,
     LocalTime,
     MaxPerOrder,
+    FeeCents,
     PriceCents,
+    SeatLabel,
     Quantity,
+    TaxRateBps,
     TimeZoneName,
     is_well_formed_id,
 )
@@ -118,13 +122,18 @@ class CreateEventBody(StrictBody):
     ends_at_local: LocalTime
     # Addendum A: optional; null or omitted means "no team". Checked in the handler.
     team_id: str | None = None
+    tax_rate_bps: TaxRateBps = 0  # Addendum B
 
 
 class CreateTicketTypeBody(StrictBody):
     name: Label
     price_cents: PriceCents
-    quantity: Quantity
+    # Exactly one of `quantity` and `seats` (Addendum B), checked in _inventory_of. A default of
+    # None is never validated, so an explicit JSON null still fails the strict type: 400.
+    quantity: Quantity = None  # type: ignore[assignment]
+    seats: list[SeatLabel] = None  # type: ignore[assignment]
     max_per_order: MaxPerOrder = 10
+    fee_cents: FeeCents = 0  # Addendum B
     # Parsed by app.timeutil.parse_instant in the handler: Z or an explicit offset required.
     sales_start: str | None = None
     sales_end: str | None = None
@@ -140,6 +149,25 @@ def _time_error(exc: TimeInputError) -> ApiError:
 
 def _event_cancelled() -> ApiError:
     return ApiError(409, "event_cancelled", "The event is cancelled")
+
+
+MAX_SEATS = 5_000
+
+
+def _inventory_of(body: CreateTicketTypeBody) -> tuple[int, list[str] | None]:
+    """(quantity, seat labels or None). Addendum B: a seated type is created with `seats`
+    (1 to 5,000 labels, unique ignoring case) instead of `quantity`; both or neither is 400."""
+    sent = body.model_fields_set
+    if ("quantity" in sent) == ("seats" in sent):
+        raise _invalid("Invalid request body: send exactly one of quantity and seats")
+    if "quantity" in sent:
+        return body.quantity, None
+    labels = body.seats
+    if not 1 <= len(labels) <= MAX_SEATS:
+        raise _invalid(f"Invalid request body: seats must list 1 to {MAX_SEATS:,} labels")
+    if len({label.lower() for label in labels}) != len(labels):
+        raise _invalid("Invalid request body: seat labels must be unique, ignoring case")
+    return len(labels), labels
 
 
 def _sales_window(body: CreateTicketTypeBody) -> tuple[datetime | None, datetime | None]:
@@ -163,16 +191,25 @@ _LOCK_EVENT = f"SELECT {EVENT_COLUMNS} FROM events WHERE id = %s AND org_id = %s
 
 _INSERT_EVENT = f"""
 INSERT INTO events (id, org_id, title, description, timezone,
-                    starts_at_local, ends_at_local, starts_at, ends_at, team_id)
-VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                    starts_at_local, ends_at_local, starts_at, ends_at, team_id, tax_rate_bps)
+VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
 RETURNING {EVENT_COLUMNS}
 """
 
 _INSERT_TICKET_TYPE = f"""
 INSERT INTO ticket_types (id, event_id, name, price_cents, quantity, max_per_order,
-                          sales_start, sales_end)
-VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                          sales_start, sales_end, fee_cents, seated)
+VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
 RETURNING {TICKET_TYPE_COLUMNS}
+"""
+
+# One statement for up to 5,000 seats. Rows are produced in list order, so the identity `seq`
+# (the seat-map order) follows the order the labels were sent.
+_INSERT_SEATS = """
+INSERT INTO seats (id, ticket_type_id, label, label_key)
+SELECT gen_random_uuid()::text, %s, u.label, lower(u.label)
+FROM unnest(%s::text[]) WITH ORDINALITY AS u(label, n)
+ORDER BY u.n
 """
 
 _HAS_TICKET_TYPE = "SELECT EXISTS (SELECT 1 FROM ticket_types WHERE event_id = %s)"
@@ -274,6 +311,7 @@ async def create_event(request: Request) -> JSONResponse:
                 (
                     str(uuid.uuid4()), org_id, body.title, body.description, body.timezone,
                     body.starts_at_local, body.ends_at_local, starts_at, ends_at, body.team_id,
+                    body.tax_rate_bps,
                 ),
             )
             return await cur.fetchone()
@@ -304,6 +342,7 @@ async def create_ticket_type(request: Request) -> JSONResponse:
         await _require_event_covered(conn, event_id, org_id, user, role)
 
     body = await read_json_object(request, CreateTicketTypeBody)
+    quantity, seat_labels = _inventory_of(body)
     sales_start, sales_end = _sales_window(body)
 
     async with request.app.state.pool.connection() as conn:
@@ -313,14 +352,18 @@ async def create_ticket_type(request: Request) -> JSONResponse:
             await _require_covered(conn, org_id, user, role, _event_value(event, "team_id"))
             if _status(event) == "cancelled":
                 raise _event_cancelled()
+            tt_id = str(uuid.uuid4())
             cur = await conn.execute(
                 _INSERT_TICKET_TYPE,
                 (
-                    str(uuid.uuid4()), event_id, body.name, body.price_cents, body.quantity,
-                    body.max_per_order, sales_start, sales_end,
+                    tt_id, event_id, body.name, body.price_cents, quantity,
+                    body.max_per_order, sales_start, sales_end, body.fee_cents,
+                    seat_labels is not None,
                 ),
             )
             row = await cur.fetchone()
+            if seat_labels is not None:
+                await conn.execute(_INSERT_SEATS, (tt_id, seat_labels))
     return JSONResponse({"ticket_type": ticket_type_json(row)}, status_code=201)
 
 
@@ -369,6 +412,55 @@ async def public_event(request: Request) -> JSONResponse:
     )
 
 
+# Addendum B seat map. The type must belong to a PUBLISHED event (unknown, draft and cancelled
+# events look the same, as on the public event detail); an unseated type has no seats.
+_PUBLIC_TICKET_TYPE = """
+SELECT 1 FROM ticket_types t JOIN events e ON e.id = t.event_id
+WHERE t.id = %s AND t.event_id = %s AND e.status = 'published'
+"""
+_SEATS_PAGE = """
+SELECT label, status, seq FROM seats
+WHERE ticket_type_id = %s AND seq > %s ORDER BY seq LIMIT %s
+"""
+
+
+def _seat_json(row: tuple) -> dict[str, Any]:
+    return {"label": row[0], "status": row[1]}
+
+
+async def public_seat_map(request: Request) -> JSONResponse:
+    """GET /api/events/{event_id}/ticket-types/{tt_id}/seats: anyone, published events only.
+
+    Order: 404 (ids, published event, type of that event) -> 400 (pagination) -> expire overdue
+    holds on this type (the same pre-step order creation runs, app.routes.orders
+    .expire_overdue_holds, so a seat held by an overdue pending order reads `available`) ->
+    one read-only snapshot for the published check and the page.
+    """
+    event_id = request.path_params["event_id"]
+    tt_id = request.path_params["tt_id"]
+    if not (is_well_formed_id(event_id) and is_well_formed_id(tt_id)):
+        raise not_found()
+    pool = request.app.state.pool
+    async with pool.connection() as conn:
+        cur = await conn.execute(_PUBLIC_TICKET_TYPE, (tt_id, event_id))
+        if await cur.fetchone() is None:
+            raise not_found()
+    scope = f"seats:{tt_id}"
+    page = read_page(request, scope)
+    await expire_overdue_holds(pool, [tt_id])
+    async with pool.connection() as conn:
+        async with conn.transaction():
+            await conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            cur = await conn.execute(_PUBLIC_TICKET_TYPE, (tt_id, event_id))
+            if await cur.fetchone() is None:
+                raise not_found()  # cancelled in between
+            cur = await conn.execute(_SEATS_PAGE, (tt_id, page.after, page.limit + 1))
+            rows = await cur.fetchall()
+    return JSONResponse(
+        finish_page(request, scope, page, rows, seq_of=lambda r: r[-1], to_json=_seat_json)
+    )
+
+
 # --- identity-events area: org list and detail, PATCH, public list ----------------------
 #
 # PATCH changes only the fields sent (`model_fields_set`). A field sent as null is a 400,
@@ -387,6 +479,7 @@ class PatchEventBody(StrictBody):
     ends_at_local: LocalTime = None  # type: ignore[assignment]
     # Addendum A: omitted keeps the team; explicit null asks to move the event to no team.
     team_id: str | None = None
+    tax_rate_bps: TaxRateBps = None  # type: ignore[assignment]  # Addendum B
 
 
 class PatchTicketTypeBody(StrictBody):
@@ -394,11 +487,14 @@ class PatchTicketTypeBody(StrictBody):
     price_cents: PriceCents = None  # type: ignore[assignment]
     quantity: Quantity = None  # type: ignore[assignment]
     max_per_order: MaxPerOrder = None  # type: ignore[assignment]
+    fee_cents: FeeCents = None  # type: ignore[assignment]  # Addendum B
     sales_start: str | None = None  # null clears the bound
     sales_end: str | None = None
 
 
-_EVENT_FIELDS = ("title", "description", "timezone", "starts_at_local", "ends_at_local")
+_EVENT_FIELDS = (
+    "title", "description", "timezone", "starts_at_local", "ends_at_local", "tax_rate_bps",
+)
 _TICKET_TYPE_FIELDS = ("name", "price_cents", "quantity", "max_per_order", "sales_start", "sales_end")
 
 # Addendum A: the caller's team scope is applied in SQL, before cursor and limit.
@@ -419,20 +515,20 @@ _PUBLIC_ORG_EVENTS_PAGE = (
 )
 _TICKET_TYPE_IN_EVENT = "SELECT 1 FROM ticket_types WHERE id = %s AND event_id = %s"
 _LOCK_TICKET_TYPE = (
-    "SELECT name, price_cents, quantity, max_per_order, sales_start, sales_end, sold, held "
-    "FROM ticket_types WHERE id = %s AND event_id = %s FOR NO KEY UPDATE"
+    "SELECT name, price_cents, quantity, max_per_order, sales_start, sales_end, sold, held, "
+    "fee_cents, seated FROM ticket_types WHERE id = %s AND event_id = %s FOR NO KEY UPDATE"
 )
 _UPDATE_EVENT = f"""
 UPDATE events
 SET title = %s, description = %s, timezone = %s, starts_at_local = %s, ends_at_local = %s,
-    starts_at = %s, ends_at = %s, team_id = %s
+    starts_at = %s, ends_at = %s, team_id = %s, tax_rate_bps = %s
 WHERE id = %s
 RETURNING {EVENT_COLUMNS}
 """
 _UPDATE_TICKET_TYPE = f"""
 UPDATE ticket_types
 SET name = %s, price_cents = %s, quantity = %s, max_per_order = %s,
-    sales_start = %s, sales_end = %s
+    sales_start = %s, sales_end = %s, fee_cents = %s
 WHERE id = %s
 RETURNING {TICKET_TYPE_COLUMNS}
 """
@@ -551,7 +647,7 @@ async def patch_event(request: Request) -> JSONResponse:
                 (
                     merged["title"], merged["description"], merged["timezone"],
                     merged["starts_at_local"], merged["ends_at_local"], starts_at, ends_at,
-                    new_team, event_id,
+                    new_team, merged["tax_rate_bps"], event_id,
                 ),
             )
             return await cur.fetchone()
@@ -595,7 +691,7 @@ async def patch_ticket_type(request: Request) -> JSONResponse:
             current = await cur.fetchone()
             if current is None:
                 raise not_found()
-            name, price, quantity, max_per_order, start, end, sold, held = current
+            name, price, quantity, max_per_order, start, end, sold, held, fee, seated = current
             if "name" in sent:
                 name = body.name
             if "price_cents" in sent:
@@ -604,12 +700,18 @@ async def patch_ticket_type(request: Request) -> JSONResponse:
                 quantity = body.quantity
             if "max_per_order" in sent:
                 max_per_order = body.max_per_order
+            if "fee_cents" in sent:
+                fee = body.fee_cents
             if "sales_start" in sent:
                 start = new_start
             if "sales_end" in sent:
                 end = new_end
             if start is not None and end is not None and end <= start:
                 raise _invalid("Invalid request body: sales_end must be after sales_start")
+            if seated and "quantity" in sent:
+                # Addendum B: seats can't change after creation (`seats` itself is an unknown
+                # field here, so it is already a 400).
+                raise _invalid("Invalid request body: quantity cannot change on a seated ticket type")
             if _status(event) == "cancelled":
                 raise _event_cancelled()
             if quantity < sold + held:
@@ -621,7 +723,8 @@ async def patch_ticket_type(request: Request) -> JSONResponse:
                 cur = await conn.execute(_SELECT_TICKET_TYPE, (tt_id,))
             else:
                 cur = await conn.execute(
-                    _UPDATE_TICKET_TYPE, (name, price, quantity, max_per_order, start, end, tt_id)
+                    _UPDATE_TICKET_TYPE,
+                    (name, price, quantity, max_per_order, start, end, fee, tt_id),
                 )
             row = await cur.fetchone()
     return JSONResponse({"ticket_type": ticket_type_json(row)})

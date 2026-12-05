@@ -113,6 +113,46 @@ async def load_scope(conn: AsyncConnection, org_id: str, user_id: str, role: str
     )
 
 
+# The subtree a lead manages `team_id` through: every team under the HIGHEST ancestor of
+# `team_id` (or `team_id` itself) where the user is `lead`. Empty when the user leads none.
+_LED_SUBTREE_OF = """
+WITH RECURSIVE anc (id, parent_team_id, depth) AS (
+    SELECT id, parent_team_id, 1 FROM teams WHERE id = %(team_id)s AND org_id = %(org_id)s
+  UNION ALL
+    SELECT t.id, t.parent_team_id, a.depth + 1
+    FROM anc a
+    JOIN teams t ON t.id = a.parent_team_id
+    WHERE a.depth < %(max_depth)s
+),
+root AS (
+    SELECT a.id
+    FROM anc a
+    JOIN team_memberships m ON m.team_id = a.id AND m.user_id = %(user_id)s AND m.role = 'lead'
+    ORDER BY a.depth DESC
+    LIMIT 1
+),
+sub (id, depth) AS (
+    SELECT id, 1 FROM root
+  UNION ALL
+    SELECT c.id, s.depth + 1
+    FROM sub s
+    JOIN teams c ON c.parent_team_id = s.id
+    WHERE s.depth < %(max_depth)s AND c.org_id = %(org_id)s
+)
+SELECT id FROM sub
+"""
+
+
+async def led_subtree_of(conn: AsyncConnection, org_id: str, user_id: str,
+                         team_id: str) -> frozenset[str]:
+    """The team ids of the one subtree through which `user_id` leads `team_id` (Addendum A:
+    "a lead can only add users who are already in a team of that subtree"). A lead of two
+    unrelated subtrees gets only the one that contains `team_id`."""
+    cur = await conn.execute(_LED_SUBTREE_OF, {
+        "team_id": team_id, "org_id": org_id, "user_id": user_id, "max_depth": MAX_DEPTH})
+    return frozenset(r[0] for r in await cur.fetchall())
+
+
 async def lead_user_ids(conn: AsyncConnection, team_id: str | None) -> frozenset[str]:
     """Users who lead this team or any ancestor (empty for None). For webhook recipients."""
     if team_id is None:

@@ -39,7 +39,7 @@ from app.org_reads import member_snapshot
 from app.orgs import ANY_ROLE, OWNER, forbidden, not_found, require_member
 from app.pagination import finish_page, read_page
 from app.routes.auth import user_json
-from app.teams import MAX_DEPTH, TeamScope, load_scope, require_team_in_org
+from app.teams import MAX_DEPTH, TeamScope, led_subtree_of, load_scope, require_team_in_org
 from app.txretry import with_deadlock_retry
 from app.validation import Label, is_well_formed_id
 
@@ -296,7 +296,10 @@ async def add_team_member(request: Request) -> JSONResponse:
             if not scope.is_owner:
                 # A lead may only add a user who is already in a team of their subtree: never
                 # someone's first team, never someone from outside the lead's teams.
-                if not (await _user_team_ids(conn, org_id, body.user_id)) & scope.led:
+                # "That subtree" is the one the lead manages THIS team through, not every
+                # subtree the lead happens to lead (security audit, finding 4).
+                subtree = await led_subtree_of(conn, org_id, user["id"], team_id)
+                if not (await _user_team_ids(conn, org_id, body.user_id)) & subtree:
                     raise forbidden()
             cur = await conn.execute(_INSERT_TEAM_MEMBER, (team_id, body.user_id, org_id, body.role))
             if await cur.fetchone() is None:

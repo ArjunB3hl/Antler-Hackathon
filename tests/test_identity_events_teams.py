@@ -354,3 +354,32 @@ def test_db_assisted_lead_user_ids_and_leads_sql_on_postgres(local_api, world, d
     assert count(COVERS_SQL, "false", "'{}'") == 1  # only the event with no team
     music = checked_id(world.teams["M"])
     assert count(LEADS_SQL, "false", f"ARRAY['{music}']") == 1
+
+
+# --- security audit of 5 December 2026, finding 4 ---------------------------------------------
+
+
+def test_a_lead_of_two_unrelated_subtrees_cannot_carry_a_user_from_one_into_the_other(local_api, world):
+    """Addendum A: "a lead can only add users who are already in a team of THAT subtree" -- the
+    subtree of the team being added to, not every subtree the lead leads."""
+    lead = staff(local_api, world.owner, world.org)
+    add_team_member(world.owner, world.org, world.teams["M"], lead.id, "lead")   # Music (+ Leaf)
+    add_team_member(world.owner, world.org, world.teams["V"], lead.id, "lead")   # Vancouver
+    in_v = staff(local_api, world.owner, world.org)
+    add_team_member(world.owner, world.org, world.teams["V"], in_v.id, "member")
+    in_leaf = staff(local_api, world.owner, world.org)
+    add_team_member(world.owner, world.org, world.teams["L"], in_leaf.id, "member")
+
+    # Vancouver's member is not in Music's subtree: the lead may not add them to Music or Leaf,
+    # as member or as lead.
+    for team, role in (("M", "member"), ("M", "lead"), ("L", "member")):
+        reply = add_team_member(lead, world.org, world.teams[team], in_v.id, role, expect=None)
+        assert reply.status == 403, (team, role, reply.status)
+        assert reply.json()["error"]["code"] == "forbidden"
+    # And the other way round.
+    reply = add_team_member(lead, world.org, world.teams["V"], in_leaf.id, "member", expect=None)
+    assert reply.status == 403
+    # Inside one subtree the lead still can: Leaf's member into Music.
+    add_team_member(lead, world.org, world.teams["M"], in_leaf.id, "member")
+    # Nothing was added by the refusals: the owner can still add Vancouver's member to Music.
+    add_team_member(world.owner, world.org, world.teams["M"], in_v.id, "member")

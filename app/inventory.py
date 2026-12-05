@@ -47,17 +47,21 @@ FOR NO KEY UPDATE OF o SKIP LOCKED
 """
 
 # Request-scoped reconciliation: the due orders of ONE event that hold any of the requested
-# types. Locks are BLOCKING (taken in ascending id), so a hold another transaction is busy
+# types, or (Addendum B, B-PROMO-OVERDUE-EXPIRY) that redeemed the requested promo code of
+# this event, so an expired hold on another type never answers a false
+# promo_code_already_used / promo_code_exhausted. Locks are BLOCKING (taken in ascending id), so a hold another transaction is busy
 # releasing is waited for instead of skipped; after the wait Postgres re-evaluates the WHERE
 # clause, so an order that is no longer pending (paid, cancelled, expired) drops out.
 _DUE_FOR_TYPES = """
 SELECT o.id FROM orders o
 WHERE o.status = 'pending' AND o.expires_at <= clock_timestamp()
-  AND o.event_id = %s
-  AND EXISTS (SELECT 1 FROM order_items i
-              WHERE i.order_id = o.id AND i.ticket_type_id = ANY(%s))
+  AND o.event_id = %(event_id)s
+  AND (EXISTS (SELECT 1 FROM order_items i
+               WHERE i.order_id = o.id AND i.ticket_type_id = ANY(%(types)s))
+       OR o.promo_code_id IN (SELECT pc.id FROM promo_codes pc
+                              WHERE pc.event_id = %(event_id)s AND pc.code = %(promo)s))
 ORDER BY o.id
-LIMIT %s
+LIMIT %(limit)s
 FOR NO KEY UPDATE OF o
 """
 
@@ -205,10 +209,12 @@ async def expire_due_orders_of_event(conn: AsyncConnection, *, event_id: str, li
 
 
 async def expire_due_holds_for(
-    conn: AsyncConnection, *, event_id: str, ticket_type_ids: list[str], limit: int = 100
+    conn: AsyncConnection, *, event_id: str, ticket_type_ids: list[str], limit: int = 100,
+    promo_code: str | None = None,
 ) -> int:
     """Create-order pre-step, inside a transaction: expire up to `limit` due pending orders of
-    `event_id` holding any of `ticket_type_ids`, waiting for rows other transactions hold.
+    `event_id` holding any of `ticket_type_ids`, or that redeemed `promo_code` (upper case, as
+    stored) of this event, waiting for rows other transactions hold.
 
     Returns how many were expired; the caller loops until this returns 0. Both the event and
     the types bind the query, so ids naming another event's ticket types touch nothing.
@@ -217,7 +223,9 @@ async def expire_due_holds_for(
     # event-cancel cascade, which takes it FOR NO KEY UPDATE, never meets this half-way.
     if not await _event_open_for_expiry(conn, event_id):
         return 0
-    cur = await conn.execute(_DUE_FOR_TYPES, (event_id, ticket_type_ids, limit))
+    cur = await conn.execute(_DUE_FOR_TYPES, {
+        "event_id": event_id, "types": ticket_type_ids, "promo": promo_code, "limit": limit,
+    })
     return await _expire_locked(conn, [row[0] for row in await cur.fetchall()])
 
 

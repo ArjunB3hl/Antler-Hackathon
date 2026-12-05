@@ -202,8 +202,10 @@ FROM orders o JOIN events e ON e.id = o.event_id WHERE o.id = %s
 """
 
 
-async def expire_overdue_holds(pool, event_id: str, ticket_type_ids: list[str]) -> None:
-    """Expire every overdue pending order of this event holding one of these types.
+async def expire_overdue_holds(pool, event_id: str, ticket_type_ids: list[str], *,
+                               promo_code: str | None = None) -> None:
+    """Expire every overdue pending order of this event holding one of these types, or that
+    redeemed `promo_code` (upper case) of this event (Addendum B: its redemption is released).
 
     Short batches, each its own transaction (rerun if chosen as a deadlock victim), until a
     batch finds none. The locks wait for a hold another request is busy releasing, so this
@@ -213,7 +215,8 @@ async def expire_overdue_holds(pool, event_id: str, ticket_type_ids: list[str]) 
     async def batch(conn) -> int:
         async with conn.transaction():
             return await expire_due_holds_for(
-                conn, event_id=event_id, ticket_type_ids=ticket_type_ids, limit=EXPIRY_BATCH
+                conn, event_id=event_id, ticket_type_ids=ticket_type_ids, limit=EXPIRY_BATCH,
+                promo_code=promo_code,
             )
 
     while await with_deadlock_retry(pool, batch):
@@ -408,6 +411,15 @@ async def create_order(request: Request) -> Response:
 
     basket = Basket(event_id, body) if body is not None else None
     request_fingerprint = basket.fingerprint if basket is not None else b""
+    # Body-shape errors the fingerprint cannot see (a line with neither or both of quantity /
+    # seats is dropped from it; a repeated seat collapses) are held 400s, so such a body never
+    # matches a stored record at any replay site (B-MIXED-LINE-REPLAY).
+    if basket is not None and held_error is None:
+        if basket.mixed:
+            held_error = _validation(
+                "Each line sends either quantity or seats, and a ticket type one of them")
+        elif basket.duplicate_seat:
+            held_error = _validation("The same seat appears twice in this order")
 
     # 3. Replay before anything else is checked.
     if held_error is None:
@@ -435,17 +447,14 @@ async def create_order(request: Request) -> Response:
     if held_error is not None:
         raise held_error
     assert key is not None and basket is not None
-    if basket.mixed:
-        raise _validation("Each line sends either quantity or seats, and a ticket type one of them")
-    if basket.duplicate_seat:
-        raise _validation("The same seat appears twice in this order")
     if any(not is_well_formed_id(tt) for tt in basket.type_ids()):
         raise _validation("A ticket type does not belong to this event")
 
     # 6. Release every overdue hold on the requested types, so an already expired hold never
     #    causes a false sold_out or seat_unavailable (however many other overdue orders the
-    #    event has). It also gives back the promo uses of those expired orders.
-    await expire_overdue_holds(pool, event_id, basket.type_ids())
+    #    event has). It also gives back the promo uses of those expired orders, and expires
+    #    the overdue orders that redeemed the requested promo code on any other type.
+    await expire_overdue_holds(pool, event_id, basket.type_ids(), promo_code=basket.promo_code)
 
     return await with_deadlock_retry(
         pool, lambda conn: _place(conn, user, key, event_id, basket, hold_seconds),

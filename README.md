@@ -138,6 +138,10 @@ From a fresh clone, `docker compose up` must bring up all dependencies and serve
 
 Tests: `tests/test_orders_teams.py` (tree Toronto > Music > Jazz, Toronto > Sports, plus an unassigned event).
 
+### As built (Addendum B: orders)
+
+Checkout with promo codes and reserved seats, the per-unit price snapshot (`app/pricing.py` is the only place prices are calculated; pay charges the stored `total_cents`), release of promo redemptions and seats on unpaid cancel and expiry, buyer views under the code-disclosure policy (`app.orders.may_see_code`: a ticket's `code` only for its current holder or an organizer route), and the ledger's `fees_cents` / `tax_cents`. Order of checks, lock order, fingerprint rules and open readings: [docs/as-built/orders-addendum-b.md](docs/as-built/orders-addendum-b.md). Tests: `tests/test_pricing_unit.py`, `tests/test_orders_addendum_b.py`, `tests/test_orders_addendum_b_views.py`.
+
 ### Build order
 
 This is the proposed order of work. Replace these design notes with the implemented architecture and measured results as features land.

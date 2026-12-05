@@ -15,12 +15,17 @@ from psycopg import AsyncConnection
 _RELEASE = "UPDATE ticket_types SET held = held - %s WHERE id = %s"
 
 _DUE = """
-SELECT id FROM orders
-WHERE status = 'pending' AND expires_at <= clock_timestamp() {scope}
-ORDER BY id
+SELECT o.id FROM orders o
+WHERE o.status = 'pending' AND o.expires_at <= clock_timestamp() {scope}
+ORDER BY o.id
 LIMIT %s
-FOR NO KEY UPDATE SKIP LOCKED
+FOR NO KEY UPDATE OF o SKIP LOCKED
 """
+_SCOPE_EVENT = "AND o.event_id = %s"
+_SCOPE_TYPES = (
+    "AND EXISTS (SELECT 1 FROM order_items i "
+    "WHERE i.order_id = o.id AND i.ticket_type_id = ANY(%s))"
+)
 
 _ITEMS_FOR_RELEASE = (
     "SELECT ticket_type_id, quantity FROM order_items WHERE order_id = %s ORDER BY ticket_type_id"
@@ -57,16 +62,25 @@ async def expire_order(conn: AsyncConnection, order_id: str) -> None:
 
 
 async def expire_due_orders(
-    conn: AsyncConnection, *, event_id: str | None = None, limit: int = 100
+    conn: AsyncConnection,
+    *,
+    event_id: str | None = None,
+    ticket_type_ids: list[str] | None = None,
+    limit: int = 100,
 ) -> int:
-    """Inside a transaction: expire pending orders past `expires_at`. Returns how many.
+    """Inside a transaction: expire up to `limit` pending orders past `expires_at`.
 
-    Rows another transaction holds (a pay or cancel in progress) are skipped, not waited on.
+    Scope: every order, one event's orders, or the orders holding any of `ticket_type_ids`.
+    Returns how many were expired; a caller that must reach every overdue hold loops until
+    this returns less than `limit`. Rows another transaction holds (a pay or cancel in
+    progress) are skipped, not waited on: that transaction judges expiry itself.
     """
-    if event_id is None:
-        cur = await conn.execute(_DUE.format(scope=""), (limit,))
+    if ticket_type_ids is not None:
+        cur = await conn.execute(_DUE.format(scope=_SCOPE_TYPES), (ticket_type_ids, limit))
+    elif event_id is not None:
+        cur = await conn.execute(_DUE.format(scope=_SCOPE_EVENT), (event_id, limit))
     else:
-        cur = await conn.execute(_DUE.format(scope="AND event_id = %s"), (event_id, limit))
+        cur = await conn.execute(_DUE.format(scope=""), (limit,))
     due = [row[0] for row in await cur.fetchall()]
     if not due:
         return 0

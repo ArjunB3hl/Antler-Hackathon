@@ -1,4 +1,4 @@
-"""Database-assisted test helper: run one SQL statement in the stack under test.
+"""Test helpers: the APP_BASE_URL guard, and running one SQL statement in the stack under test.
 
 The compose command comes from GATEHOUSE_COMPOSE (for example
 `docker compose -p myproject -f docker-compose.yml -f my.override.yml`). There is no
@@ -20,6 +20,17 @@ import pytest
 REPO_ROOT = Path(__file__).resolve().parents[1]
 UUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 SKIP_REASON = "database-assisted: set GATEHOUSE_COMPOSE to the compose command of the stack under test"
+NO_BASE_URL = "set APP_BASE_URL to the stack under test (these tests never fall back to port 8080)"
+
+
+def require_app_base_url() -> None:
+    """Call at module level: skip the whole module unless APP_BASE_URL is set explicitly.
+
+    tests/conftest.py falls back to http://127.0.0.1:8080, which may be a stack that must
+    not receive writes; a forgotten variable must never send these tests there.
+    """
+    if not os.environ.get("APP_BASE_URL", "").strip():
+        pytest.skip(NO_BASE_URL, allow_module_level=True)
 
 
 def compose_prefix() -> list[str] | None:

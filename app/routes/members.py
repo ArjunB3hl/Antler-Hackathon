@@ -9,8 +9,10 @@ each other at the same moment): every membership mutation runs in ONE transactio
 locks the ORGANIZATION row `FOR NO KEY UPDATE`, which serializes all membership changes of
 that org; then re-reads the caller's role with a plain read, reads the target, applies the
 last-owner rule (409 `last_owner`), and only then the caller's re-read role (404 if removed,
-403 if demoted while waiting), then writes. So the loser of two owners demoting or removing
-each other always gets 409 `last_owner`, as the spec names that case. The caller's
+403 if demoted while waiting), then writes. Of two owners demoting or removing each other,
+exactly one succeeds. When the two requests overlap, the other gets 409 `last_owner`; if the
+first had already committed before the second arrived, the second caller is by then staff (403)
+or not a member (404), as in the sequential case (404 -> 403 -> 409 order). The caller's
 membership row is deliberately NOT taken FOR SHARE here: two owners acting on each other would
 each hold a share lock the other's UPDATE needs, a deadlock.
 """

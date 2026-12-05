@@ -7,18 +7,32 @@ the hook themselves; event cancel resets counters without it).
 
 Public names and signatures here are FROZEN (others import them): `release_inventory`,
 `release_order_holds`, `expire_order`, `expire_due_orders`, `expire_due_orders_of_event`,
-`expire_due_holds_for`. Add, never rename, remove or change parameters.
+`expire_due_holds_for`, `release_promo_redemptions`. Add, never rename, remove or change
+parameters (`release_inventory` gained the keyword-only `seat_ids`; old calls still work).
+
+Addendum B: a seated type's release frees exactly the given seats (`seat_ids`) with its
+counter, and an unpaid order's promo redemption is released (row deleted, `redemptions - 1`)
+by `release_promo_redemptions`, which `release_order_holds` and the expiry batch call BEFORE
+any ticket type (promo rows come before ticket types in the lock order).
 
 Lock order (global): idempotency advisory lock -> organization -> membership -> event row ->
-order rows (ascending id) -> ticket-type rows (ascending id) -> ticket rows. Exclusive row
-locks are FOR NO KEY UPDATE.
+order rows (ascending id) -> promo code rows (ascending id) -> ticket-type rows (ascending
+id) -> ticket rows. Exclusive row locks are FOR NO KEY UPDATE. Seats have no lock of their
+own: the seated ticket type's row lock covers them.
 """
 
 from __future__ import annotations
 
+import inspect
+
 from psycopg import AsyncConnection
 
+from app.seats import free_seats
 from app.waitlist import on_inventory_released
+
+# Until the waitlist hook takes `seat_ids` (refunds-waitlist lane), unseated releases call it
+# exactly as before; a seated release needs the keyword.
+_HOOK_TAKES_SEATS = "seat_ids" in inspect.signature(on_inventory_released).parameters
 
 _RELEASE = "UPDATE ticket_types SET held = held - %s WHERE id = %s"
 
@@ -62,6 +76,23 @@ _MARK_EXPIRED_MANY = (
     "UPDATE orders SET status = 'expired' WHERE id = ANY(%s) AND status = 'pending' RETURNING id"
 )
 
+_SEATS_OF_ORDERS = """
+SELECT ticket_type_id, array_agg(id ORDER BY seq) FROM seats
+WHERE order_id = ANY(%s)
+GROUP BY ticket_type_id
+"""
+
+# Promo redemptions of unpaid orders: lock the promo rows (ascending id), delete the
+# redemptions, give each promo back one use per deleted row.
+_PROMOS_OF_ORDERS = """
+SELECT p.id FROM promo_codes p
+WHERE p.id IN (SELECT o.promo_code_id FROM orders o WHERE o.id = ANY(%s) AND o.promo_code_id IS NOT NULL)
+ORDER BY p.id
+FOR NO KEY UPDATE OF p
+"""
+_DELETE_REDEMPTIONS = "DELETE FROM promo_redemptions WHERE order_id = ANY(%s) RETURNING promo_code_id"
+_GIVE_BACK = "UPDATE promo_codes SET redemptions = redemptions - %s WHERE id = %s"
+
 _ITEMS_FOR_RELEASE_MANY = """
 SELECT ticket_type_id, sum(quantity)::int FROM order_items
 WHERE order_id = ANY(%s)
@@ -70,8 +101,13 @@ ORDER BY ticket_type_id
 """
 
 
-async def release_inventory(conn: AsyncConnection, ticket_type_id: str, units: int) -> None:
+async def release_inventory(
+    conn: AsyncConnection, ticket_type_id: str, units: int, *, seat_ids: list[str] | None = None
+) -> None:
     """Give `units` held units of a ticket type back, then offer them to the waitlist.
+
+    Seated type: `seat_ids` (len == units) are the exact seats freed with the counter; the
+    hook then offers those seats, in seat order. Unseated: `seat_ids` is None, as before.
 
     The caller holds the event row FOR SHARE (taken before the order lock) and the order row
     lock, inside one transaction for one event.
@@ -80,17 +116,47 @@ async def release_inventory(conn: AsyncConnection, ticket_type_id: str, units: i
     holds for waiting buyers under the same ticket-type row lock.
     """
     await conn.execute(_RELEASE, (units, ticket_type_id))
+    if seat_ids:
+        await free_seats(conn, seat_ids)
+        if _HOOK_TAKES_SEATS:
+            await on_inventory_released(conn, ticket_type_id, units, seat_ids=seat_ids)
+        # else: the seats are simply available again until the waitlist lane lands seat_ids
+        return
     # Still holding the ticket-type row lock (taken by the UPDATE) and, from the caller, the
     # event row FOR SHARE: released units go to waiting buyers before anyone else can take
     # them. The hook never takes the event lock itself.
     await on_inventory_released(conn, ticket_type_id, units)
 
 
+async def release_promo_redemptions(conn: AsyncConnection, order_ids: list[str]) -> None:
+    """Release the promo redemptions of orders that expire or are cancelled UNPAID, in the
+    transaction that changes their status. Never for refunds (a paid order keeps its use)."""
+    if not order_ids:
+        return
+    cur = await conn.execute(_PROMOS_OF_ORDERS, (order_ids,))
+    if not await cur.fetchall():
+        return
+    cur = await conn.execute(_DELETE_REDEMPTIONS, (order_ids,))
+    released: dict[str, int] = {}
+    for (promo_id,) in await cur.fetchall():
+        released[promo_id] = released.get(promo_id, 0) + 1
+    for promo_id in sorted(released):
+        await conn.execute(_GIVE_BACK, (released[promo_id], promo_id))
+
+
+async def _seats_by_type(conn: AsyncConnection, order_ids: list[str]) -> dict[str, list[str]]:
+    cur = await conn.execute(_SEATS_OF_ORDERS, (order_ids,))
+    return {tt: list(ids) for tt, ids in await cur.fetchall()}
+
+
 async def release_order_holds(conn: AsyncConnection, order_id: str) -> None:
-    """Release every item of a pending order, in ascending ticket-type id."""
+    """Release every item of a pending order: its promo redemption first (lock order), then
+    each ticket type in ascending id, with the exact seats of seated types."""
+    await release_promo_redemptions(conn, [order_id])
+    seats = await _seats_by_type(conn, [order_id])
     cur = await conn.execute(_ITEMS_FOR_RELEASE, (order_id,))
     for ticket_type_id, quantity in await cur.fetchall():
-        await release_inventory(conn, ticket_type_id, quantity)
+        await release_inventory(conn, ticket_type_id, quantity, seat_ids=seats.get(ticket_type_id))
 
 
 async def expire_order(conn: AsyncConnection, order_id: str) -> None:
@@ -119,9 +185,11 @@ async def _expire_locked(conn: AsyncConnection, due: list[str]) -> int:
     expired = [row[0] for row in await cur.fetchall()]
     if not expired:
         return 0
+    await release_promo_redemptions(conn, expired)
+    seats = await _seats_by_type(conn, expired)
     cur = await conn.execute(_ITEMS_FOR_RELEASE_MANY, (expired,))
     for ticket_type_id, units in await cur.fetchall():
-        await release_inventory(conn, ticket_type_id, units)
+        await release_inventory(conn, ticket_type_id, units, seat_ids=seats.get(ticket_type_id))
     return len(expired)
 
 

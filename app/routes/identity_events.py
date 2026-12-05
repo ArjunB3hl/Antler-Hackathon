@@ -12,9 +12,11 @@ from app.routes.events import (
     list_public_events,
     patch_event,
     patch_ticket_type,
+    public_seat_map,
 )
 from app.routes.members import add_member, change_member_role, list_members, remove_member
 from app.routes.orgs import list_my_orgs
+from app.routes.promo_codes import create_promo_code, list_promo_codes, patch_promo_code
 from app.routes.teams import (
     add_team_member,
     create_team,
@@ -35,6 +37,7 @@ IDENTITY_EVENTS_ROUTES = [
     Route("/orgs/{org_id}/events/{event_id}/ticket-types/{tt_id}", patch_ticket_type,
           methods=["PATCH"]),
     Route("/events", list_public_events, methods=["GET"]),
+    Route("/events/{event_id}/ticket-types/{tt_id}/seats", public_seat_map, methods=["GET"]),
     Route("/orgs/{org_id}/members", list_members, methods=["GET"]),
     Route("/orgs/{org_id}/members", add_member, methods=["POST"]),
     Route("/orgs/{org_id}/members/{user_id}", change_member_role, methods=["PATCH"]),
@@ -47,4 +50,8 @@ IDENTITY_EVENTS_ROUTES = [
     Route("/orgs/{org_id}/teams/{team_id}/members", add_team_member, methods=["POST"]),
     Route("/orgs/{org_id}/teams/{team_id}/members/{user_id}", remove_team_member,
           methods=["DELETE"]),
+    Route("/orgs/{org_id}/events/{event_id}/promo-codes", list_promo_codes, methods=["GET"]),
+    Route("/orgs/{org_id}/events/{event_id}/promo-codes", create_promo_code, methods=["POST"]),
+    Route("/orgs/{org_id}/events/{event_id}/promo-codes/{promo_id}", patch_promo_code,
+          methods=["PATCH"]),
 ]

@@ -51,10 +51,17 @@ def hold_seconds() -> int:
     return _integer(os.environ, "ORDER_HOLD_SECONDS", default=600, minimum=1)
 
 
+# Open for promotion: a published event not yet started AND the type inside its sales window
+# (security audit 5: the same comparison as checkout, now < sales_start or now >= sales_end is
+# closed), all against ONE clock reading. Closed -> nobody is promoted; the units stay in stock.
 _TYPE_AND_EVENT = """
 SELECT t.price_cents, t.fee_cents, e.tax_rate_bps, t.seated, t.quantity - t.sold - t.held,
-       e.id, e.org_id, e.status = 'published' AND clock_timestamp() < e.starts_at
+       e.id, e.org_id,
+       e.status = 'published' AND c.now < e.starts_at
+       AND (t.sales_start IS NULL OR c.now >= t.sales_start)
+       AND (t.sales_end IS NULL OR c.now < t.sales_end)
 FROM ticket_types t JOIN events e ON e.id = t.event_id
+CROSS JOIN (SELECT clock_timestamp() AS now) c
 WHERE t.id = %s
 """
 # The freed seats that are still available, in seat-map order (FIFO: first seat, first waiter),

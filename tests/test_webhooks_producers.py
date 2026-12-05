@@ -211,6 +211,13 @@ def test_event_cancelled_with_its_refunds(setup):
     assert reply.status == 200
     refunded = expect(s, "order.refunded")
     assert refunded[0]["data"]["order"]["id"] == data["order"]["id"]
+    # Arjun, 15:45 ET: the cancel path sends the same {refund, order} as a direct refund.
+    assert set(refunded[0]["data"]) == {"refund", "order"}
+    refund = refunded[0]["data"]["refund"]
+    assert refund["order_id"] == data["order"]["id"]
+    assert refund["amount_cents"] == data["order"]["total_cents"]
+    assert sorted(refund["ticket_ids"]) == sorted(t["id"] for t in data["tickets"])
+    assert refunded[0]["data"]["order"]["status"] == "refunded"
     cancelled = expect(s, "event.cancelled")
     assert cancelled[0]["data"]["event"]["id"] == s.event_id
 
@@ -302,3 +309,115 @@ def test_a_stalled_receiver_never_slows_or_fails_the_triggering_requests(setup):
         assert reply.elapsed_ms < 4000, f"{name} took {reply.elapsed_ms:.0f} ms while the receiver stalled"
     # And the deliveries still happen (asynchronously).
     assert s.receiver.wait_for("/p/owner", 3, WAIT)
+
+
+# --- gap item 7, decided by Arjun (15:45 ET): event cancel's order.refunded = {"refund", "order"} ---
+
+
+def _delivered(s: Setup, path: str, hook: Hook, event_type: str, order_id: str | None = None) -> list:
+    """Requests of one type received on `path`, one per event id, each signature checked."""
+    out = {}
+    for req in s.receiver.for_path(path):
+        body = json.loads(req.body)
+        if body["type"] != event_type:
+            continue
+        if order_id is not None and body["data"].get("order", {}).get("id") != order_id:
+            continue
+        signature_ok = _signed(hook.secret, req)
+        assert signature_ok, "signature does not verify"
+        out.setdefault(body["id"], req)
+    return list(out.values())
+
+
+def _ledger(s: Setup) -> dict:
+    reply = s.send("GET", f"/api/orgs/{s.org}/ledger?limit=100", user=s.owner)
+    assert reply.status == 200
+    return reply.json()
+
+
+def test_event_cancel_order_refunded_carries_a_real_refund_with_fees(setup):
+    s = setup
+    path = "/p/cancel"
+    hook = create_webhook(s.api, s.owner, s.org, f"http://{ALLOWED_HOST}:{s.receiver.port}{path}",
+                          ["order.refunded", "event.cancelled"])
+
+    # Second event of the same org: a real direct refund supplies the reference refund shape.
+    body = {"title": "Direct Refund Night", "description": "", "timezone": "UTC",
+            "starts_at_local": "2030-07-01T19:00", "ends_at_local": "2030-07-01T23:00"}
+    reply = s.send("POST", f"/api/orgs/{s.org}/events", body, s.owner)
+    assert reply.status == 201
+    other = Setup(s.api, s.receiver, s.org, s.owner, s.lead, reply.json()["event"]["id"], s.hooks)
+    other_tt = other.ticket_type(1500, 5)
+    other.publish()
+    direct_paid = other.buy(register(s.api), other_tt)
+    reply = s.send("POST", f"/api/orgs/{s.org}/orders/{direct_paid['order']['id']}/refunds",
+                   {"ticket_ids": [direct_paid["tickets"][0]["id"]]}, s.owner, key=True)
+    assert reply.status == 201
+    direct_refund_keys = set(reply.json()["refund"])
+
+    # The cancelled event: price 500, fee 4, tax 1032 bp -> 52, one ticket costs 556.
+    reply = s.send("PATCH", f"/api/orgs/{s.org}/events/{s.event_id}", {"tax_rate_bps": 1032}, s.owner)
+    assert reply.status == 200
+    reply = s.send("POST", f"/api/orgs/{s.org}/events/{s.event_id}/ticket-types",
+                   {"name": "Fee TT", "price_cents": 500, "fee_cents": 4, "quantity": 5}, s.owner)
+    assert reply.status == 201
+    tt = reply.json()["ticket_type"]["id"]
+    s.publish()
+    paid = s.buy(register(s.api), tt)
+    order_id = paid["order"]["id"]
+    assert paid["order"]["total_cents"] == 556
+
+    reply = s.send("POST", f"/api/orgs/{s.org}/events/{s.event_id}/cancel", user=s.owner)
+    assert reply.status == 200
+    # event.cancelled is recorded last, so once it arrives every order.refunded has been recorded.
+    for _ in range(int(WAIT * 20)):
+        if _delivered(s, path, hook, "event.cancelled"):
+            break
+        s.receiver.wait_for(path, len(s.receiver.for_path(path)) + 1, 0.05)
+    assert len(_delivered(s, path, hook, "event.cancelled")) == 1
+    s.receiver.wait_for(path, len(s.receiver.for_path(path)) + 1, QUIET)
+
+    got = _delivered(s, path, hook, "order.refunded", order_id)
+    assert len(got) == 1, f"{len(got)} order.refunded deliveries for the order"
+    raw = got[0].body
+    assert b'"code"' not in raw
+    data = json.loads(raw)["data"]
+    assert set(data) == {"refund", "order"}
+    refund, order = data["refund"], data["order"]
+    assert set(refund) == direct_refund_keys
+    assert refund["order_id"] == order["id"] == order_id
+    assert refund["amount_cents"] == 556 == paid["order"]["total_cents"]
+    assert sorted(refund["ticket_ids"]) == sorted(t["id"] for t in paid["tickets"])
+    assert order["status"] == "refunded"
+    reply = s.send("GET", f"/api/orders/{order_id}", user=s.owner)
+    assert reply.status == 200
+    current = reply.json()["order"]
+    money = {k for k in current if k.endswith("_cents")}
+    assert money and {k: order.get(k) for k in money} == {k: current[k] for k in money}
+    assert current["status"] == "refunded"
+
+    ledger = _ledger(s)
+    entries = [e for e in ledger["items"] if e["order_id"] == order_id and e["type"] == "refund"]
+    assert [e["amount_cents"] for e in entries] == [556]
+
+    # A repeat cancel: the app's answer today, and nothing new anywhere.
+    reply = s.send("POST", f"/api/orgs/{s.org}/events/{s.event_id}/cancel", user=s.owner)
+    assert reply.status == 409 and reply.json()["error"]["code"] == "event_cancelled"
+    s.receiver.wait_for(path, len(s.receiver.for_path(path)) + 1, QUIET)
+    assert len(_delivered(s, path, hook, "order.refunded", order_id)) == 1
+    stored = psql(
+        "SELECT count(*) FROM webhook_events "
+        f"WHERE org_id = '{checked_id(s.org)}' AND type = 'order.refunded' "
+        f"AND body::jsonb #>> '{{data,order,id}}' = '{checked_id(order_id)}'"
+    )
+    assert stored == "1"
+    rows = psql(
+        "SELECT count(*) FROM webhook_deliveries d JOIN webhook_events e ON e.id = d.event_id "
+        f"WHERE d.webhook_id = '{checked_id(hook.id)}' AND e.type = 'order.refunded' "
+        f"AND e.body::jsonb #>> '{{data,order,id}}' = '{checked_id(order_id)}'"
+    )
+    assert rows == "1"
+    after = _ledger(s)
+    assert [e for e in after["items"] if e["type"] == "refund"] == \
+        [e for e in ledger["items"] if e["type"] == "refund"]
+    assert after["summary"]["refunded_cents"] == ledger["summary"]["refunded_cents"]

@@ -43,7 +43,7 @@ EDITORS = ANY_ROLE
 
 EVENT_COLUMNS = (
     "id, org_id, title, description, timezone, starts_at_local, ends_at_local, "
-    "starts_at, ends_at, status, created_at"
+    "starts_at, ends_at, status, created_at, has_cover"
 )
 _EVENT_KEYS = tuple(c.strip() for c in EVENT_COLUMNS.split(","))
 
@@ -76,7 +76,7 @@ def event_json(row: tuple) -> dict[str, Any]:
         "starts_at": format_timestamp(e["starts_at"]),
         "ends_at": format_timestamp(e["ends_at"]),
         "status": e["status"],
-        "cover_url": None,
+        "cover_url": f"/api/events/{e['id']}/cover" if e["has_cover"] else None,
         "created_at": format_timestamp(e["created_at"]),
     }
 

@@ -8,7 +8,7 @@ Gatehouse is the backend API for a multi-tenant event ticketing platform: organi
 docker compose up
 ```
 
-Health: `curl http://localhost:8080/api/health` answers `200 {"status":"ok"}`.
+Health: `curl http://localhost:8080/api/health` answers `200 {"status":"ok"}`. The API listens on host loopback only (`127.0.0.1:8080`).
 
 **Test it** (Python 3.11 or newer; one install command, then the suite against the running stack):
 
@@ -107,7 +107,7 @@ From a fresh clone, `docker compose up` must bring up all dependencies and serve
 
 ### As built (slice 1)
 
-**Services.** `docker compose up` starts three containers. `db` is Postgres 17; it sits only on an internal Compose network and publishes no port. `migrate` (same image, runs once and exits 0) applies migrations and sets up the API's database role (see hardening A3). `api` is a Starlette app served by uvicorn with 4 worker processes; it is the only published service (`localhost:8080`). The API container runs read-only, as a non-root user, with all Linux capabilities dropped.
+**Services.** `docker compose up` starts three containers. `db` is Postgres 17; it sits only on an internal Compose network and publishes no port. `migrate` (same image, runs once and exits 0) applies migrations and sets up the API's database role (see hardening A3). `api` is a Starlette app served by uvicorn with 4 worker processes; it is the only published service (`127.0.0.1:8080`, loopback only since A4). The API container runs read-only, as a non-root user, with all Linux capabilities dropped.
 
 **State.** Postgres is the single owner of durable state. The API workers are stateless: each holds only a psycopg 3 async connection pool, so any worker can serve any request and a restart loses nothing. Data lives in the `pgdata` volume and survives `docker compose restart`; `docker compose down -v` erases it.
 
@@ -262,10 +262,10 @@ The initial brief is recorded in [event/spec.md](event/spec.md). Add dated links
 
 Known limits: webhook delivery is at least once (receivers may see the same event id twice); there is no retention sweep for webhook history; open product questions are listed in [DECISIONS.md](DECISIONS.md) as "open — awaiting Arjun". No clean-clone boot check of the submission instructions has been recorded yet. A request whose HTTP framing is malformed (for example a non-numeric `Content-Length`) is rejected by uvicorn itself with a plain-text 400, not the JSON error envelope. An oversized JSON body gets its 413 after the server has read and discarded the rest of it, up to 16 MiB and 5 seconds; a client that writes a larger body, or writes it more slowly, before reading the reply may see the connection close instead of the 413. While Postgres is unreachable, a request that needs the database waits about 30 seconds for a pooled connection and then fails with the fixed 500 (health answers 503 at once). Migration configuration errors report only `category=configuration`, not which variable is wrong.
 
-**Hardening items** (from the earlier security review): A3 is fixed in the commit that introduced the `migrate` service (see the integration log for its SHA); A4 is tracked.
+**Hardening items A3 and A4** (from the earlier security review): A3 is fixed in the commit that introduced the `migrate` service; A4 in the commit after it, which changes only the publish line and these notes (see the integration log for both SHAs).
 
 - `A3 (P2), fixed` — the API no longer holds the PostgreSQL bootstrap credential. Design: the bootstrap owner (`gatehouse`, a superuser created by the postgres image) owns the schema and runs migrations in the one-shot `migrate` service, the only container besides `db` that mounts `dbsecret`. After the migrations, on every boot, the migrator creates or re-asserts the runtime role `gatehouse_app` (`app/runtime_role.py`): LOGIN, NOSUPERUSER, NOCREATEDB, NOCREATEROLE, NOREPLICATION, NOBYPASSRLS, member of no role, owner of nothing; CONNECT, USAGE on schema `public`, SELECT/INSERT/UPDATE/DELETE on every table except `schema_migrations`, USAGE/SELECT on sequences, the same through `ALTER DEFAULT PRIVILEGES` for later migrations, and CREATE on the schema and TEMPORARY on the database revoked from PUBLIC. Its password is generated once into the `appsecret` volume (mode 0400, uid 10001) and re-asserted unchanged on every boot, so `docker compose restart` never breaks a running API; the statement that sets it carries only a SCRAM-SHA-256 verifier computed client-side (`PGconn.encrypt_password`), never the plaintext. The `api` container has no `dbsecret` mount, no owner user or password in its environment, and no `group_add`. Existing volumes upgrade on the next `up` with no manual step. `tests/test_identity_events_runtime_role.py` asserts the role's login, attributes, ownership and refused DDL.
-- `A4 (P3)` — the API port is published on all host interfaces (`8080:8080`); a loopback-only binding is under consideration and must not break the contract that the suite reaches `http://localhost:8080`.
+- `A4 (P3), fixed` — the API is published on host loopback only (`127.0.0.1:8080:8080`). Remaining limitation: it is not reachable from another machine or from another container through the host port; a scorer must run on the Docker host. Use `http://127.0.0.1:8080`: no IPv6 `[::1]` mapping is published, so a client that resolves `localhost` to `::1` and does not fall back to IPv4 is refused (the clean-clone check saw busybox `wget` refused on `localhost`; `curl` and Python `urllib` fell back and got 200). Publishing `[::1]:8080` as well would stop the container from starting on a host with IPv6 disabled, so it is not added. The previous `8080:8080` had neither problem.
 
 Measured results (writer, December 5, 2026, host load 23 to 27):
 - Upgrade in place of an existing dev volume (4,935 users, 3,941 orgs, 4,546 events, 456 orders, 8 tickets): every count identical after the rebuild, a token issued before the upgrade still valid, API healthy 7 s after `up`.

@@ -86,8 +86,9 @@ services:
         condition: service_healthy
       migrate:
         condition: service_completed_successfully
+    # Host loopback only (hardening A4): not reachable from another machine.
     ports:
-      - "8080:8080"
+      - "127.0.0.1:8080:8080"
     # Lets a webhook receiver on the Docker host be reached as host.docker.internal on Linux too
     # (Docker Desktop provides the name already). It is still subject to WEBHOOK_ALLOWED_HOSTS.
     extra_hosts:

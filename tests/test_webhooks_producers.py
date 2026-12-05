@@ -213,3 +213,92 @@ def test_event_cancelled_with_its_refunds(setup):
     assert refunded[0]["data"]["order"]["id"] == data["order"]["id"]
     cancelled = expect(s, "event.cancelled")
     assert cancelled[0]["data"]["event"]["id"] == s.event_id
+
+
+# --- spec gap audit: "data holds the objects the API returns for that resource" -----------------
+
+
+def test_order_paid_data_is_the_order_the_pay_route_returned(setup):
+    s = setup
+    tt = s.ticket_type(1500, 10)
+    s.publish()
+    paid = s.buy(register(s.api), tt)  # the pay route's 200 body
+    body = expect(s, "order.paid")[0]
+    assert body["data"] == {"order": paid["order"]}  # field for field, Addendum B fields included
+
+
+def test_order_refunded_data_is_the_refund_routes_body(setup):
+    s = setup
+    tt = s.ticket_type(1500, 5)
+    s.publish()
+    paid = s.buy(register(s.api), tt)
+    reply = s.send("POST", f"/api/orgs/{s.org}/orders/{paid['order']['id']}/refunds",
+                   {"ticket_ids": [paid["tickets"][0]["id"]]}, s.owner, key=True)
+    assert reply.status == 201
+    body = expect(s, "order.refunded")[0]
+    assert body["data"] == reply.json()  # {"refund": ..., "order": ...}
+
+
+def test_ticket_checked_in_data_is_the_check_in_ticket_without_its_code(setup):
+    s = setup
+    tt = s.ticket_type(0, 5)
+    s.publish()
+    bought = s.buy(register(s.api), tt)
+    reply = s.send("POST", f"/api/orgs/{s.org}/events/{s.event_id}/check-in",
+                   {"code": bought["tickets"][0]["code"]}, s.owner)
+    assert reply.status == 200
+    returned = {k: v for k, v in reply.json()["ticket"].items() if k != "code"}
+    body = expect(s, "ticket.checked_in")[0]
+    assert body["data"] == {"ticket": returned}
+
+
+def test_waitlist_promoted_data_is_the_promoted_pending_order(setup):
+    s = setup
+    tt = s.ticket_type(1500, 1)
+    s.publish()
+    first, second = register(s.api), register(s.api)
+    paid = s.buy(first, tt)
+    assert s.send("POST", f"/api/events/{s.event_id}/ticket-types/{tt}/waitlist", user=second).status == 201
+    reply = s.send("POST", f"/api/orgs/{s.org}/orders/{paid['order']['id']}/refunds",
+                   {"ticket_ids": [paid["tickets"][0]["id"]]}, s.owner, key=True)
+    assert reply.status == 201
+    body = expect(s, "waitlist.promoted")[0]
+    assert set(body["data"]) == {"order", "ticket_type_id"}
+    assert body["data"]["ticket_type_id"] == tt
+    order = body["data"]["order"]
+    assert order["status"] == "pending" and order["event_id"] == s.event_id
+    # The same order the promoted user now sees.
+    mine = s.send("GET", f"/api/orders/{order['id']}", user=second)
+    assert mine.status == 200 and mine.json()["order"]["id"] == order["id"]
+
+
+# --- spec gap audit: "Delivery ... must never slow down or fail the API request" -------------------
+
+
+def test_a_stalled_receiver_never_slows_or_fails_the_triggering_requests(setup):
+    """Every receiver stalls 7 s (beyond the 5 s delivery timeout). Pay, refund and check-in
+    must still answer at once: if a request waited for delivery it would take >= 5 s."""
+    s = setup
+    s.receiver.plan = lambda path, n: (200, 7.0, {})
+    paid_tt, free_tt = s.ticket_type(1500, 5), s.ticket_type(0, 5)
+    s.publish()
+    buyer = register(s.api)
+    reply = s.send("POST", f"/api/events/{s.event_id}/orders",
+                   {"items": [{"ticket_type_id": paid_tt, "quantity": 1}]}, buyer, key=True)
+    assert reply.status == 201
+    order_id = reply.json()["order"]["id"]
+    timed = []
+    pay = s.send("POST", f"/api/orders/{order_id}/pay", {"card_number": GOOD_CARD}, buyer)
+    timed.append(("pay", pay, 200))
+    refund = s.send("POST", f"/api/orgs/{s.org}/orders/{order_id}/refunds",
+                    {"ticket_ids": [pay.json()["tickets"][0]["id"]]}, s.owner, key=True)
+    timed.append(("refund", refund, 201))
+    free = s.buy(buyer, free_tt)
+    check_in = s.send("POST", f"/api/orgs/{s.org}/events/{s.event_id}/check-in",
+                      {"code": free["tickets"][0]["code"]}, s.owner)
+    timed.append(("check-in", check_in, 200))
+    for name, reply, status in timed:
+        assert reply.status == status, name
+        assert reply.elapsed_ms < 4000, f"{name} took {reply.elapsed_ms:.0f} ms while the receiver stalled"
+    # And the deliveries still happen (asynchronously).
+    assert s.receiver.wait_for("/p/owner", 3, WAIT)

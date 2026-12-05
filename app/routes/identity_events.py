@@ -5,8 +5,11 @@ from __future__ import annotations
 
 from starlette.routing import Route
 
+from app.routes.auth import login, logout
 from app.routes.orgs import list_my_orgs
 
 IDENTITY_EVENTS_ROUTES = [
+    Route("/auth/login", login, methods=["POST"]),
+    Route("/auth/logout", logout, methods=["POST"]),
     Route("/orgs", list_my_orgs, methods=["GET"]),
 ]

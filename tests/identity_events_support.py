@@ -24,6 +24,11 @@ import pytest
 
 from tests.http_harness import Request
 
+# Never fall back to the frozen candidate on port 8080 (tests/conftest.py does when unset).
+if not os.environ.get("APP_BASE_URL", "").strip():
+    pytest.skip("identity-events HTTP tests need APP_BASE_URL (they never default to :8080)",
+                allow_module_level=True)
+
 PASSWORD = "correct horse battery"
 REPO_ROOT = Path(__file__).resolve().parents[1]
 UUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
@@ -123,3 +128,32 @@ def db_sql():
         return result.stdout.strip()
 
     return run
+
+
+_KEY_RE = re.compile(r"[a-z0-9.@-]{3,254}")
+
+
+def checked_key(email: str) -> str:
+    """The email_key of a test address made of ASCII lowercase-safe characters only."""
+    key = email.lower()
+    assert _KEY_RE.fullmatch(key)
+    return key
+
+
+def send_many(api, requests: list[Request], timeout: float = 30.0):
+    """Release all requests at once (barrier) and return replies in the same order."""
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    from tests.http_harness import LocalAPI
+
+    ready = Barrier(len(requests), timeout=timeout)
+    base = os.environ["APP_BASE_URL"]
+
+    def go(request: Request):
+        client = LocalAPI(base, timeout=timeout)
+        ready.wait()
+        return client.send(request)
+
+    with ThreadPoolExecutor(max_workers=len(requests)) as pool:
+        return [f.result() for f in [pool.submit(go, r) for r in requests]]

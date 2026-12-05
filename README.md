@@ -25,6 +25,24 @@ export GATEHOUSE_PSQL="$GATEHOUSE_COMPOSE exec -T db psql -U gatehouse -d gateho
 APP_BASE_URL=http://127.0.0.1:<port> .venv/bin/python -m pytest -q tests/
 ```
 
+### Performance
+
+**PERF-ORG-ORDERS: closed on candidate `cd33cbe`.** Independent benchmark: 4 app workers, PostgreSQL 17, 100 events / 10,000 tickets / 5,000 ledger entries (verified by public reads), 50 clients, 500 samples per route.
+
+- `GET /api/orgs/{orgId}/orders` (owner, default limit): p95 was 598.484 ms on `e92369a` (target under 500 ms) and is 68.325 ms on `cd33cbe`, 500/500 HTTP 200.
+- Fix: the org order list reads its page and items in one statement (orders `a0224e3`, on integration as `cd33cbe`). Authorization before pagination, cursors and response shape are unchanged; no migration.
+- All seven scored routes are within target on `cd33cbe` (p95, ms):
+
+| Route | p95 (ms) |
+| --- | --- |
+| Event list | 243.951 |
+| Event detail | 30.073 |
+| Order detail | 40.038 |
+| Org orders | 68.325 |
+| Attendees | 50.246 |
+| Ledger | 153.503 |
+| Order creation | 334.315 |
+
 ## Runtime contract
 
 From a fresh clone, `docker compose up` must bring up all dependencies and serve `GET http://localhost:8080/api/health` with HTTP 200 and `{"status":"ok"}` within 60 seconds. Keep data through `docker compose restart` and support a clean reset with `docker compose down -v` followed by `up`. Set the specified Compose defaults for `ORDER_HOLD_SECONDS` (600), `WEBHOOK_RETRY_BASE_SECONDS` (2) and `WEBHOOK_ALLOWED_HOSTS` (empty).

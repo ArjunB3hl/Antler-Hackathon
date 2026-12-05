@@ -17,6 +17,10 @@ class DatabaseUnavailable(RuntimeError):
     """Postgres did not accept a connection within the allowed wait."""
 
 
+class MigrationRefused(RuntimeError):
+    """A migration found data it must not change. Its message names ids only, never values."""
+
+
 def conninfo_for(db: DatabaseSettings) -> str:
     """Build a libpq connection string. The password is read from its file, not from the environment."""
     return make_conninfo(

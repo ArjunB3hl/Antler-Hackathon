@@ -360,3 +360,40 @@ def test_oversized_body_is_413_for_clients_that_write_before_reading(local_api, 
     assert health.status == 200
     follow_up = local_api.send(Request("POST", "/api/auth/register", register_body()))
     assert follow_up.status == 201
+
+
+# --- email comparison is a Unicode case fold (finding A1) --------------------
+
+
+def foldable_unique() -> str:
+    """Hex letters a-f, so upper-casing changes them and case folding restores them."""
+    return uuid.uuid4().hex
+
+
+@pytest.mark.parametrize(
+    "first,second",
+    [
+        (lambda u: f"ς{u}@example.test", lambda u: f"Σ{u.upper()}@EXAMPLE.TEST"),
+        (lambda u: f"Σ{u.upper()}@EXAMPLE.TEST", lambda u: f"ς{u}@example.test"),
+        (lambda u: f"straße.{u}@example.test", lambda u: f"STRASSE.{u.upper()}@EXAMPLE.TEST"),
+    ],
+    ids=["final sigma then capital sigma", "capital sigma then final sigma", "sharp s then SS"],
+)
+def test_email_uniqueness_uses_unicode_case_fold(local_api, first, second):
+    unique = foldable_unique()
+    email = first(unique)
+    reply = local_api.send(Request("POST", "/api/auth/register", register_body(email=email)))
+    assert reply.status == 201
+    assert reply.json()["user"]["email"] == email
+    duplicate = local_api.send(Request("POST", "/api/auth/register", register_body(email=second(unique))))
+    assert_error(duplicate, 409, "email_taken")
+
+
+def test_concurrent_registration_of_case_folded_pair_yields_one_account(local_api, send_together):
+    unique = foldable_unique()
+    first = Request("POST", "/api/auth/register", register_body(email=f"ς{unique}@example.test"))
+    second = Request("POST", "/api/auth/register", register_body(email=f"Σ{unique.upper()}@EXAMPLE.TEST"))
+    left, right = send_together(first, second)
+    assert left.error is None and right.error is None
+    assert sorted([left.status, right.status]) == [201, 409]
+    assert_error(left if left.status == 409 else right, 409, "email_taken")

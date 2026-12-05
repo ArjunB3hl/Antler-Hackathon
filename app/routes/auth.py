@@ -17,6 +17,7 @@ from starlette.responses import JSONResponse
 from app.auth import authenticate
 from app.errors import ApiError
 from app.http import StrictBody, format_timestamp, read_json_object
+from app.identity import email_key
 from app.security import hash_password, new_session_token
 
 
@@ -99,7 +100,7 @@ async def register(request: Request) -> JSONResponse:
         async with conn.transaction():
             cur = await conn.execute(
                 _INSERT_USER,
-                (str(uuid.uuid4()), body.email, body.email.lower(), body.name, password_hash),
+                (str(uuid.uuid4()), body.email, email_key(body.email), body.name, password_hash),
             )
             row = await cur.fetchone()
             if row is None:

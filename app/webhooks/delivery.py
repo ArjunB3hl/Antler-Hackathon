@@ -101,22 +101,41 @@ def _wrap_tls(sock: socket.socket, server_hostname: str, timeout: float) -> sock
     return context.wrap_socket(sock, server_hostname=server_hostname)
 
 
+def _scope_index(address) -> int:
+    """An IPv6 zone as the integer index socket.connect expects (0 when there is none)."""
+    scope = getattr(address, "scope_id", None)
+    if not scope:
+        return 0
+    return int(scope) if str(scope).isdigit() else socket.if_nametoindex(str(scope))
+
+
 def _connect(addresses: list, port: int, deadline: float) -> socket.socket:
+    """Try each vetted address in turn. Each one gets an equal share of the time left (at
+    least 1 s, the last one all of it), so an unreachable first address cannot use the whole
+    budget. A socket is closed on any failure, and a bad address never ends the loop early."""
     last_error: Exception = OSError("no address")
-    for address in addresses:
+    for index, address in enumerate(addresses):
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             break
-        family = socket.AF_INET6 if address.version == 6 else socket.AF_INET
-        sock = socket.socket(family, socket.SOCK_STREAM)
-        sock.settimeout(remaining)
+        left = len(addresses) - index
+        share = remaining if left == 1 else min(remaining, max(1.0, remaining / left))
+        sock = None
         try:
-            target = (str(address), port, 0, address.scope_id or 0) if family == socket.AF_INET6 else (str(address), port)
+            if address.version == 6:
+                sock = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
+                target = (str(address).split("%", 1)[0], port, 0, _scope_index(address))
+            else:
+                sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                target = (str(address), port)
+            sock.settimeout(share)
             sock.connect(target)
+            sock.settimeout(max(0.001, deadline - time.monotonic()))
             return sock
-        except OSError as exc:
-            last_error = exc
-            sock.close()
+        except Exception as exc:  # noqa: BLE001  (TypeError, ValueError, OSError: try the next one)
+            last_error = exc if isinstance(exc, OSError) else OSError(type(exc).__name__)
+            if sock is not None:
+                sock.close()
     raise last_error
 
 

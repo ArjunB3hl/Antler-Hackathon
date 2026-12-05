@@ -441,3 +441,84 @@ def test_db_assisted_refunded_cents_equal_refund_entries_across_the_whole_databa
         "WHERE coalesce(a.t, 0) <> coalesce(b.l, 0)"
     )
     assert int(out) == 0, f"{out} orgs where refunded_cents and refund entries differ"
+
+
+# --- hook bound (security review hardening note) -----------------------------------------------------
+
+_HOOK_SCRIPT = '''
+import asyncio, json, sys
+import psycopg
+from app.config import load_settings
+from app.db import conninfo_for
+from app.seats import free_seats
+from app.waitlist import on_inventory_released
+P = json.loads(sys.argv[1])
+
+async def main():
+    async with await psycopg.AsyncConnection.connect(conninfo_for(load_settings().database)) as conn:
+        async with conn.transaction():
+            # As a releasing caller would: event FOR SHARE, the type row locked, tickets void,
+            # sold - n, the seats freed; then the hook, here with MORE seat ids than units.
+            await conn.execute("SELECT 1 FROM events WHERE id = %s FOR SHARE", (P["event"],))
+            await conn.execute("SELECT 1 FROM ticket_types WHERE id = %s FOR NO KEY UPDATE", (P["tt"],))
+            await conn.execute("UPDATE tickets SET status = 'void' WHERE order_id = %s", (P["order"],))
+            await conn.execute("UPDATE ticket_types SET sold = sold - %s WHERE id = %s",
+                               (len(P["seats"]), P["tt"]))
+            await free_seats(conn, P["seats"])
+            await on_inventory_released(conn, P["tt"], P["units"], seat_ids=P["seats"])
+    print(json.dumps({"ok": True}))
+
+asyncio.run(main())
+'''
+
+
+def _run_hook_in_api(params: dict) -> None:
+    import json
+    import os
+    import shlex
+    import subprocess
+
+    from tests.refunds_waitlist_support import REPO_ROOT
+
+    raw = os.environ.get("GATEHOUSE_COMPOSE", "").strip()
+    if not raw:
+        pytest.skip("database-assisted: set GATEHOUSE_COMPOSE")
+    result = subprocess.run(
+        [*shlex.split(raw), "exec", "-T", "api", "python", "-", json.dumps(params)],
+        cwd=REPO_ROOT, input=_HOOK_SCRIPT, capture_output=True, text=True, timeout=120,
+    )
+    assert result.returncode == 0, "hook script in the api container failed"
+
+
+def test_db_assisted_hook_offers_at_most_units_seats_lowest_first(local_api):
+    shop = new_shop(local_api)
+    tt = seated_type(shop, ["A1", "A2", "A3", "A4"], price=500, fee=0)
+    shop.publish()
+    buyer = register(local_api)
+    reply = order(local_api, buyer, shop.event_id, tt, seats=["A4", "A3", "A2", "A1"])
+    assert reply.status == 201, why(reply)
+    data = pay(local_api, buyer, reply.json()["order"]["id"])
+    waiters = [register(local_api) for _ in range(3)]
+    v = Venue(shop, tt)
+    for w in waiters:
+        reply = join(local_api, w, v)
+        assert reply.status == 201, why(reply)
+    seat_ids = psql(f"SELECT string_agg(id, ',' ORDER BY seq DESC) FROM seats WHERE ticket_type_id = '{checked(tt)}'")
+    seat_ids = [checked(x) for x in seat_ids.split(",")]  # A4, A3, A2, A1: the worst order on purpose
+
+    _run_hook_in_api({"event": shop.event_id, "tt": tt, "order": data["order"]["id"],
+                      "seats": seat_ids, "units": 2})
+
+    (o1,) = orders_of(waiters[0], shop.event_id)
+    (o2,) = orders_of(waiters[1], shop.event_id)
+    assert o1[1:] == ("pending", 500) and o2[1:] == ("pending", 500)
+    assert seat_row(tt, "A1") == ("held", o1[0])  # lowest seat to the first waiter
+    assert seat_row(tt, "A2") == ("held", o2[0])
+    assert seat_row(tt, "A3") == ("available", None)
+    assert seat_row(tt, "A4") == ("available", None)
+    assert orders_of(waiters[2], shop.event_id) == []  # only `units` promotions
+    assert psql(f"SELECT sold, held FROM ticket_types WHERE id = '{checked(tt)}'") == "0|2"
+    held_seats = int(psql(f"SELECT count(*) FROM seats WHERE ticket_type_id = '{checked(tt)}' AND status = 'held'"))
+    assert held_seats == 2  # counters and seat rows agree
+    reply = _send(local_api, "GET", f"/api/events/{shop.event_id}/ticket-types/{tt}/waitlist/me", user=waiters[2])
+    assert reply.status == 200 and reply.json()["position"] == 1

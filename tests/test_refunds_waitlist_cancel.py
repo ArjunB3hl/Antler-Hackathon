@@ -13,7 +13,7 @@ import pytest
 from tests.http_harness import Request
 from tests.refunds_waitlist_support import (
     add_member, assert_error, check_in, checked, counters, create_order, ledger, line, new_shop,
-    paid_order, psql, refund, register, require_app_base_url, send_many, webhook_events,
+    paid_order, psql, refund, register, require_app_base_url, send_many, webhook_events, why,
 )
 
 require_app_base_url()
@@ -171,7 +171,7 @@ def test_db_assisted_cancel_racing_refunds_with_a_waitlist(local_api, iteration)
         for _ in range(3):
             reply = local_api.send(Request("POST", f"/api/events/{shop.event_id}/ticket-types/{kind}/waitlist",
                                            headers=register(local_api).auth()))
-            assert reply.status == 201
+            assert reply.status == 201, why(reply)
     reqs = []
     for o in orders + free_orders:
         for t in tids(o):
@@ -180,9 +180,9 @@ def test_db_assisted_cancel_racing_refunds_with_a_waitlist(local_api, iteration)
     reqs.insert(iteration, Request("POST", f"/api/orgs/{shop.org_id}/events/{shop.event_id}/cancel",
                                    headers=shop.owner.auth()))
     replies = send_many(local_api, reqs)
-    assert replies[iteration].status == 200
+    assert replies[iteration].status == 200, why(replies[iteration])
     for r in replies:
-        assert r.status in (200, 201, 409), r.status
+        assert r.status in (200, 201, 409), why(r)
     invariants(shop, [tt, free_tt])
     assert_no_duplicate_refund_events(shop)
 

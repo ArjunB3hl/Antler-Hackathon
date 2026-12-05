@@ -126,5 +126,27 @@ def test_writes_one_event_then_one_fan_out_with_the_serialized_body():
     assert fan_params == (event_id, "org-1", "order.paid")
 
 
+def test_ticketing_event_id_is_accepted_and_changes_nothing_yet():
+    with_id, without = _RecordingConn(), _RecordingConn()
+    asyncio.run(record_event(with_id, org_id="org-1", event_type="order.paid", data={},
+                             ticketing_event_id="ev-42"))
+    asyncio.run(record_event(without, org_id="org-1", event_type="order.paid", data={}))
+    assert [sql for sql, _ in with_id.statements] == [sql for sql, _ in without.statements]
+
+
+@pytest.mark.parametrize("bad", ["", 42, ["ev"], b"ev"])
+def test_bad_ticketing_event_id_raises_before_any_sql(bad):
+    conn = _RecordingConn()
+    with pytest.raises(ValueError):
+        asyncio.run(record_event(conn, org_id="o", event_type="order.paid", data={},
+                                 ticketing_event_id=bad))
+    assert conn.statements == []
+
+
+def test_ticketing_event_id_is_keyword_only():
+    with pytest.raises(TypeError):
+        asyncio.run(record_event(_RecordingConn(), "o", "order.paid", {}, "ev"))  # type: ignore[misc]
+
+
 def test_module_imports_no_database_driver():
     assert "psycopg" not in vars(events)

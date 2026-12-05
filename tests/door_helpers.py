@@ -241,3 +241,40 @@ def cancel_in_db(db_sql):
         db_sql(f"UPDATE events SET status = 'cancelled' WHERE id = '{checked_id(event_id)}'")
 
     return cancel
+
+
+# --- tickets ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Ticket:
+    """An issued ticket. The repr shows only the id, never the code."""
+
+    id: str
+    code: str = field(repr=False)
+
+
+def buy_free(api, user: User, event_id: str, ticket_type_id: str, quantity: int = 1) -> list[Ticket]:
+    """Order a price-0 ticket type: the order is paid at once and returns its tickets."""
+    reply = api.send(
+        Request(
+            "POST", f"/api/events/{event_id}/orders",
+            {"items": [{"ticket_type_id": ticket_type_id, "quantity": quantity}]},
+            {**user.auth, "Idempotency-Key": uuid.uuid4().hex},
+        )
+    )
+    assert reply.status == 201
+    return [Ticket(t["id"], t["code"]) for t in reply.json()["tickets"]]
+
+
+def import_csv(org_id: str, event_id: str, data: bytes, user: User, filename: str = "a.csv") -> RawReply:
+    return send_multipart(
+        f"/api/orgs/{org_id}/events/{event_id}/attendees/import",
+        [("file", filename, "text/csv", data)], user,
+    )
+
+
+def csv_bytes(rows: list[tuple[str, str, str]], header: str = "email,name,ticket_type",
+              newline: str = "\n") -> bytes:
+    lines = [header] + [",".join(r) for r in rows]
+    return (newline.join(lines) + newline).encode("utf-8")

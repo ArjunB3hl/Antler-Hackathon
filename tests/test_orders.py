@@ -545,17 +545,38 @@ def test_db_assisted_a_due_hold_being_released_by_a_failing_basket_still_sells(
 
 
 def test_db_assisted_another_events_ticket_type_is_400_and_touches_nothing_there(local_api, shop, db_sql):
+    """The foreign event's row is held by a psql session for the duration: that keeps the
+    background sweep (event FOR SHARE first) away from it, while a pre-step that selected
+    orders by ticket type alone (the old bug) would still expire the foreign order."""
+    import threading
+
     (foreign,) = published(shop, 3)
     overdue = order(local_api, register(local_api), shop.event_id, [line(foreign)]).json()["order"]["id"]
-    expire_now(db_sql, overdue)
     here = new_event(local_api, shop.owner, shop.org_id)
     own = shop.ticket_type(3, event_id=here)
     publish(local_api, shop.owner, shop.org_id, here)
     buyer = register(local_api)
-    for items in ([line(foreign)], [line(own), line(foreign)]):
-        assert_error(order(local_api, buyer, here, items), 400, "validation_error")
-    assert db_sql(f"SELECT status FROM orders WHERE id = '{checked(overdue)}'") == "pending"
-    assert db_sql(f"SELECT sold || ',' || held FROM ticket_types WHERE id = '{checked(foreign)}'") == "0,1"
+    marker = f"hold_{uuid.uuid4().hex[:12]}"
+    holder = threading.Thread(target=db_sql, args=(
+        f"BEGIN; SELECT 1 FROM events WHERE id = '{checked(shop.event_id)}' FOR NO KEY UPDATE; "
+        f"SELECT pg_sleep(6) AS {marker}; COMMIT;",
+    ))
+    holder.start()
+    try:
+        for _ in range(100):
+            if db_sql(f"SELECT count(*) FROM pg_stat_activity WHERE query LIKE '%AS {marker}%' "
+                      "AND pid <> pg_backend_pid()") == "1":
+                break
+        else:
+            raise AssertionError("the event lock was not taken")
+        expire_now(db_sql, overdue)
+        for items in ([line(foreign)], [line(own), line(foreign)]):
+            assert_error(order(local_api, buyer, here, items), 400, "validation_error")
+        # Plain reads are not blocked by the row lock.
+        assert db_sql(f"SELECT status FROM orders WHERE id = '{checked(overdue)}'") == "pending"
+        assert db_sql(f"SELECT sold || ',' || held FROM ticket_types WHERE id = '{checked(foreign)}'") == "0,1"
+    finally:
+        holder.join()
 
 
 def test_db_assisted_more_than_a_hundred_matching_overdue_holds_are_all_released(local_api, shop, db_sql):
@@ -569,7 +590,8 @@ def test_db_assisted_more_than_a_hundred_matching_overdue_holds_are_all_released
         f"SELECT id, '{wanted}', 1, 1000 FROM o RETURNING 1) "
         f"UPDATE ticket_types SET held = held + (SELECT count(*) FROM i) WHERE id = '{wanted}'"
     )
-    assert shop.remaining(tt) == 0
+    # The background sweep may already be expiring some of them (100 per event per tick);
+    # either way the first order must succeed and every overdue hold must end up released.
     assert order(local_api, register(local_api), shop.event_id, [line(tt)]).status == 201
     assert shop.remaining(tt) == 149
     assert db_sql(

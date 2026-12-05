@@ -22,6 +22,7 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 from app.config import load_settings
 from app.db import conninfo_for, create_pool
 from app.errors import EXCEPTION_HANDLERS, error_response
+from app.expiry import start_expiry_sweep
 from app.logging_setup import access_line, new_error_id, safe_method
 from app.pagination import load_cursor_key
 from app.route_labels import SCOPE_KEY, resolve_route_template, route_label
@@ -45,6 +46,7 @@ async def lifespan(app: Starlette) -> AsyncIterator[None]:
     app.state.hash_limiter = create_hash_limiter()
     app.state.cursor_key = await load_cursor_key(pool)  # None -> loaded on first use
     app.state.dummy_password_hash = await create_dummy_hash(app.state.hash_limiter)
+    app.state.expiry_sweep = start_expiry_sweep(pool)  # stops by itself once the pool closes
     try:
         yield
     finally:

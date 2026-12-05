@@ -15,11 +15,11 @@ from psycopg import AsyncConnection
 
 _RELEASE = "UPDATE ticket_types SET held = held - %s WHERE id = %s"
 
-# Background sweep: every due order; rows another transaction holds are skipped, not waited
-# on (a pay or cancel holding one judges its expiry itself).
-_DUE_ANY = """
+# Background sweep, one event per transaction; rows another transaction holds are skipped,
+# not waited on (a pay or cancel holding one judges its expiry itself).
+_DUE_OF_EVENT = """
 SELECT o.id FROM orders o
-WHERE o.status = 'pending' AND o.expires_at <= clock_timestamp()
+WHERE o.status = 'pending' AND o.expires_at <= clock_timestamp() AND o.event_id = %s
 ORDER BY o.id
 LIMIT %s
 FOR NO KEY UPDATE OF o SKIP LOCKED
@@ -94,12 +94,13 @@ async def _expire_locked(conn: AsyncConnection, due: list[str]) -> int:
     return len(due)
 
 
-async def expire_due_orders(conn: AsyncConnection, *, limit: int = 100) -> int:
-    """Background sweep, inside a transaction: expire up to `limit` due pending orders.
-
-    Skips rows other transactions hold. Returns how many were expired.
+async def expire_due_orders_of_event(conn: AsyncConnection, *, event_id: str, limit: int = 100) -> int:
+    """Background sweep, inside a transaction: expire up to `limit` due pending orders of ONE
+    event, taking the event row FOR SHARE first and skipping order rows other transactions
+    hold (a pay or cancel holding one judges its expiry itself). Returns how many expired.
     """
-    cur = await conn.execute(_DUE_ANY, (limit,))
+    await conn.execute(_LOCK_EVENT_SHARE, (event_id,))
+    cur = await conn.execute(_DUE_OF_EVENT, (event_id, limit))
     return await _expire_locked(conn, [row[0] for row in await cur.fetchall()])
 
 

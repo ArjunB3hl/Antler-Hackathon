@@ -9,12 +9,13 @@ replaying their own old key gets 403, a removed one 404, and nothing is written.
    404), the order must be an order for an event of this org (404), then the team scope
    (app.refunds.refund_denial, Addendum A): the caller must cover the event (else the same
    404) and be the org owner or lead it now (else 403);
-4. replay: a stored record for (caller, key) with the same fingerprint is returned verbatim;
+4. (no replay outside the transaction: MON-REFUND-REPLAY-TOCTOU);
 5. raise the held 400; malformed ticket ids are 400 (they cannot be tickets of the order);
 6. ONE transaction (rerun if Postgres picks it as a deadlock victim, app/txretry.py):
    advisory lock on (caller, key), membership FOR SHARE, the order's event FOR SHARE with its
    team_id read under that lock, the scope re-checked (`load_scope` in this transaction),
-   only then the record re-checked (replay, or remember a conflict), then
+   only then the record looked up (same fingerprint -> the stored response verbatim; else
+   remember a conflict), then
    app.refunds.refund_tickets, then the idempotency record with the exact response text.
 
 Idempotency keys share the per-user table and advisory lock of app.idempotency with orders:
@@ -131,12 +132,9 @@ async def create_refund(request: Request) -> Response:
     if denial is not None:
         raise denial
 
-    # 4. Replay (only for an authorized caller).
-    if held_error is None:
-        async with pool.connection() as conn:
-            stored = await idempotency.lookup(conn, user["id"], key)
-        if stored is not None and stored.fingerprint == fp:
-            return stored.response()
+    # 4. No replay here: a stored response is returned ONLY inside the transaction (step 6),
+    #    after the membership, event and scope re-checks under their locks
+    #    (MON-REFUND-REPLAY-TOCTOU). A held 400 therefore wins over a replay.
 
     # 5. The held 400.
     if held_error is not None:

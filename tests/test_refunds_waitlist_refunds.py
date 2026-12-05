@@ -76,8 +76,8 @@ def test_refund_never_exposes_codes(local_api, setup):
     shop, _tt, _buyer, data = setup
     reply = refund(local_api, shop, data["order"]["id"], ids(data)[:1])
     assert reply.status == 201
-    for t in data["tickets"]:
-        assert t["code"].encode() not in reply.body
+    leaked = sum(t["code"].encode() in reply.body for t in data["tickets"])
+    assert leaked == 0  # a count only: pytest must never print a ticket code
 
 
 def test_free_ticket_refund_is_zero_and_writes_ledger_entry(local_api):

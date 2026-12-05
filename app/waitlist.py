@@ -72,9 +72,13 @@ WHERE ticket_type_id = %s AND id = ANY(%s) AND status = 'available'
 ORDER BY seq
 LIMIT %s
 """
+# The first waiter, skipping the releasing order's own user(s) (security audit 6: they keep
+# their entry and stay eligible on anyone else's release).
 _TAKE_FIRST = """
 DELETE FROM waitlist_entries
-WHERE id = (SELECT id FROM waitlist_entries WHERE ticket_type_id = %s ORDER BY seq LIMIT 1)
+WHERE id = (SELECT id FROM waitlist_entries
+            WHERE ticket_type_id = %s AND user_id <> ALL(%s::text[])
+            ORDER BY seq LIMIT 1)
 RETURNING user_id
 """
 _USER = "SELECT email, name FROM users WHERE id = %s"
@@ -106,6 +110,7 @@ async def on_inventory_released(
     units: int,
     *,
     seat_ids: list[str] | None = None,
+    skip_user_ids: list[str] | None = None,
 ) -> None:
     """Offer released inventory of a ticket type to the waitlist, first come first served.
 
@@ -137,7 +142,7 @@ async def on_inventory_released(
     else:
         offers = [None] * min(units, remaining)
     for seat_id in offers:
-        cur = await conn.execute(_TAKE_FIRST, (ticket_type_id,))
+        cur = await conn.execute(_TAKE_FIRST, (ticket_type_id, list(skip_user_ids or [])))
         taken = await cur.fetchone()
         if taken is None:
             return  # nobody (left) waiting: the units / seats stay on public sale

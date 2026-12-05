@@ -106,7 +106,8 @@ ORDER BY ticket_type_id
 
 
 async def release_inventory(
-    conn: AsyncConnection, ticket_type_id: str, units: int, *, seat_ids: list[str] | None = None
+    conn: AsyncConnection, ticket_type_id: str, units: int, *, seat_ids: list[str] | None = None,
+    releasing_user_ids: list[str] | None = None,
 ) -> None:
     """Give `units` held units of a ticket type back, then offer them to the waitlist.
 
@@ -123,13 +124,15 @@ async def release_inventory(
     if seat_ids:
         await free_seats(conn, seat_ids)
         if _HOOK_TAKES_SEATS:
-            await on_inventory_released(conn, ticket_type_id, units, seat_ids=seat_ids)
+            await on_inventory_released(
+                conn, ticket_type_id, units, seat_ids=seat_ids, skip_user_ids=releasing_user_ids
+            )
         # else: the seats are simply available again until the waitlist lane lands seat_ids
         return
     # Still holding the ticket-type row lock (taken by the UPDATE) and, from the caller, the
     # event row FOR SHARE: released units go to waiting buyers before anyone else can take
     # them. The hook never takes the event lock itself.
-    await on_inventory_released(conn, ticket_type_id, units)
+    await on_inventory_released(conn, ticket_type_id, units, skip_user_ids=releasing_user_ids)
 
 
 async def release_promo_redemptions(conn: AsyncConnection, order_ids: list[str]) -> None:
@@ -148,6 +151,16 @@ async def release_promo_redemptions(conn: AsyncConnection, order_ids: list[str])
         await conn.execute(_GIVE_BACK, (released[promo_id], promo_id))
 
 
+# Security audit 6: a release never promotes the releasing order's own user (no hold renewed
+# forever by cancel / expire + rejoin); they keep their entry for anyone else's release.
+_USERS_OF_ORDERS = "SELECT DISTINCT user_id FROM orders WHERE id = ANY(%s) ORDER BY user_id"
+
+
+async def _users_of_orders(conn: AsyncConnection, order_ids: list[str]) -> list[str]:
+    cur = await conn.execute(_USERS_OF_ORDERS, (order_ids,))
+    return [r[0] for r in await cur.fetchall()]
+
+
 async def _seats_by_type(conn: AsyncConnection, order_ids: list[str]) -> dict[str, list[str]]:
     cur = await conn.execute(_SEATS_OF_ORDERS, (order_ids,))
     return {tt: list(ids) for tt, ids in await cur.fetchall()}
@@ -158,9 +171,11 @@ async def release_order_holds(conn: AsyncConnection, order_id: str) -> None:
     each ticket type in ascending id, with the exact seats of seated types."""
     await release_promo_redemptions(conn, [order_id])
     seats = await _seats_by_type(conn, [order_id])
+    users = await _users_of_orders(conn, [order_id])
     cur = await conn.execute(_ITEMS_FOR_RELEASE, (order_id,))
     for ticket_type_id, quantity in await cur.fetchall():
-        await release_inventory(conn, ticket_type_id, quantity, seat_ids=seats.get(ticket_type_id))
+        await release_inventory(conn, ticket_type_id, quantity, seat_ids=seats.get(ticket_type_id),
+                                releasing_user_ids=users)
 
 
 async def expire_order(conn: AsyncConnection, order_id: str) -> None:
@@ -191,9 +206,11 @@ async def _expire_locked(conn: AsyncConnection, due: list[str]) -> int:
         return 0
     await release_promo_redemptions(conn, expired)
     seats = await _seats_by_type(conn, expired)
+    users = await _users_of_orders(conn, expired)
     cur = await conn.execute(_ITEMS_FOR_RELEASE_MANY, (expired,))
     for ticket_type_id, units in await cur.fetchall():
-        await release_inventory(conn, ticket_type_id, units, seat_ids=seats.get(ticket_type_id))
+        await release_inventory(conn, ticket_type_id, units, seat_ids=seats.get(ticket_type_id),
+                                releasing_user_ids=users)
     return len(expired)
 
 

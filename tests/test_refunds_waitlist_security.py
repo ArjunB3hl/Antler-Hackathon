@@ -73,3 +73,29 @@ def test_audit5_release_outside_the_sales_window_promotes_nobody(local_api, wind
     else:
         assert shop.remaining(tt) == 1  # back in stock, nobody holds it
         assert position(local_api, shop, tt, waiter) == 1  # still waiting, place kept
+
+
+# --- audit 6: a release never promotes the releasing order's own user -----------------------------
+
+
+@pytest.mark.parametrize("with_b", [True, False])
+def test_audit6_cancelling_your_own_hold_does_not_promote_you(local_api, with_b):
+    shop = new_shop(local_api)
+    tt = shop.ticket_type(1, price=1000)
+    shop.publish()
+    a = register(local_api)
+    order_id = hold_last_unit(local_api, shop, tt, a)
+    assert join(local_api, shop, tt, a).status == 201  # A waits at position 1 behind their own hold
+    b = register(local_api)
+    if with_b:
+        assert join(local_api, shop, tt, b).status == 201
+
+    cancel(local_api, a, order_id)
+
+    if with_b:
+        assert shop.remaining(tt) == 0  # the unit went to B ...
+        reply = _send(local_api, "GET", f"/api/events/{shop.event_id}/ticket-types/{tt}/waitlist/me", b)
+        assert reply.status == 404, why(reply)  # ... promoted, so no longer waiting
+    else:
+        assert shop.remaining(tt) == 1  # back in stock
+    assert position(local_api, shop, tt, a) == 1  # A was not promoted and keeps the entry

@@ -173,6 +173,16 @@ The log-marker check covers login and logout as item 8:
 `scripts/check_log_markers.py --project gatehouse-b-dev --compose-file docker-compose.yml
 --compose-file <override> --base-url http://127.0.0.1:18085`.
 
+`scripts/log_markers_identity.py` covers the rest of this area: the login 429 path, a login
+whose database connection is lost mid-request (psql holds the per-email advisory lock and the
+app's waiting backend is terminated; nothing is stopped or restarted, so a database that is
+down at connect time stays with `check_log_markers.py --db-outage`), member add, change and
+removal with markers in the email, role, unknown fields, broken JSON, path ids, query and
+token, and `?org=`, `?cursor=` (raw and forged) and `?limit=` markers on every list. Run:
+`APP_BASE_URL=http://127.0.0.1:18085 GATEHOUSE_COMPOSE="docker compose -p gatehouse-b-dev -f
+docker-compose.yml -f <override>" python3 scripts/log_markers_identity.py`. It prints counts per
+case and exits 1 if any count is above 0 or a case did not reach the path it targets.
+
 ## Not built (yet) / tracked
 
 - `OPS1`: bounded cleanup of expired `login_attempts` rows and expired sessions across all keys.

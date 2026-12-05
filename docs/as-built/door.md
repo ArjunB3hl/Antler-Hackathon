@@ -62,5 +62,4 @@ GATEHOUSE_PSQL='docker compose -p gatehouse-c-dev -f docker-compose.yml -f <over
 ## Not built yet
 
 - Structural PNG/JPEG validation beyond the signature (finding COVER-FORMAT, waiting for Arjun's decision).
-- A check-in racing a real refund, and a real event cancellation racing imports and check-ins. They are tested with database-assisted stand-ins until the refunds-waitlist routes reach this branch.
 - p95 latency of the attendee list with 10,000 tickets: not measured (host busy); query plans checked with EXPLAIN instead (above).

@@ -4,6 +4,27 @@ Gatehouse is the backend API for a multi-tenant event ticketing platform. Organi
 
 **Start here in T3 Code.** Open this repository, choose Claude Fable 5.2 at high effort, and paste the [Fable kickoff prompt](HARNESS.md#fable-kickoff-prompt). The first handoff is a running API with a persistent user that survives a Compose restart.
 
+## Integration status
+
+This section describes the integrated tree and takes precedence over the older route lists in the introduction and in [Known limitations](#known-limitations-and-submission). It covers the base (boot, registration, `/api/me`, org create and read, event create, ticket types, publishing, the public event read) plus every merged change area. 16 of the spec's 44 routes are mounted.
+
+| Area | Built | Not built yet | Details |
+| --- | --- | --- | --- |
+| Orders and payments | `POST /api/events/{eventId}/orders` (holds, idempotency, sales windows, zero-total orders) and `GET /api/orders/{orderId}`; migration `0005` | Pay, cancel, buyer and org order lists, `GET /api/me/tickets`, ledger read, background expiry sweep | [As built (slice 3, step A)](#as-built-slice-3-step-a) |
+| Identity and events | Signed-cursor pagination (`app/pagination.py`, migration `0006`); `POST /api/auth/login` with the login rate limit (migration `0003`); `POST /api/auth/logout`; `GET /api/orgs` | Member routes; org event list and detail; `PATCH` event and ticket type; public event list | [docs/as-built/identity-events.md](docs/as-built/identity-events.md) |
+| Door | Event covers: `PUT /api/orgs/{orgId}/events/{eventId}/cover`, `GET /api/events/{eventId}/cover`, `cover_url` on event objects (migration `0007`) | Check-in, attendee list, CSV import and export | [docs/as-built/door.md](docs/as-built/door.md) |
+| Webhooks | Webhook tables and the in-transaction producer API `app.webhooks.events.record_event` (migration `0008`); no route yet | Webhook routes, delivery, signing, retries, attempt history; producers do not call `record_event` yet | No as-built document yet |
+| Refunds, waitlist, event cancel | Nothing merged yet | Refunds, waitlist routes, event cancellation and its cascade | — |
+
+Running the full suite against a stack: `APP_BASE_URL` is required, because the newer test files refuse to run without it. Database-assisted tests take their command from `GATEHOUSE_COMPOSE` (older files) and `GATEHOUSE_PSQL` (newer files). Neither has a default, and the tests skip when it is unset:
+
+```sh
+export GATEHOUSE_COMPOSE="docker compose -p <project> -f docker-compose.yml -f <override>"
+export GATEHOUSE_PSQL="$GATEHOUSE_COMPOSE exec -T db psql -U gatehouse -d gatehouse"
+.venv/bin/python -m pip install -r requirements-test.txt -r requirements.txt   # the *_unit.py files that import the app need it
+APP_BASE_URL=http://127.0.0.1:<port> .venv/bin/python -m pytest -q tests/
+```
+
 ## Runtime contract
 
 From a fresh clone, `docker compose up` must bring up all dependencies and serve `GET http://localhost:8080/api/health` with HTTP 200 and `{"status":"ok"}` within 60 seconds. Keep data through `docker compose restart` and support a clean reset with `docker compose down -v` followed by `up`. Set the specified Compose defaults for `ORDER_HOLD_SECONDS` (600), `WEBHOOK_RETRY_BASE_SECONDS` (2) and `WEBHOOK_ALLOWED_HOSTS` (empty).
@@ -93,10 +114,10 @@ The product tests run against the running Compose stack (default `http://127.0.0
 
 ```sh
 docker compose up -d --build
-.venv/bin/python -m pytest -q tests/
+APP_BASE_URL=http://127.0.0.1:8080 .venv/bin/python -m pytest -q tests/
 ```
 
-`tests/test_identity_unit.py`, `tests/test_logging_unit.py` and `tests/test_route_labels_unit.py` need no running stack (the last needs the app requirements, `pip install -r requirements.txt`, and is skipped without them); the other product tests do.
+`tests/test_identity_unit.py`, `tests/test_logging_unit.py`, `tests/test_route_labels_unit.py` and `tests/test_identity_events_pagination_unit.py` need no running stack (the last two need the app requirements, `pip install -r requirements.txt`, and are skipped without them); the other product tests do.
 
 To run against a stack on another address, set `APP_BASE_URL` (loopback only):
 

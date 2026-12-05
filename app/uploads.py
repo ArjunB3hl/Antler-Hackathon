@@ -133,13 +133,19 @@ async def read_upload(request: Request, max_file_bytes: int) -> bytes:
     try:
         form = await parser.parse()
     except _BodyTooLarge as exc:
+        _close_partial_files(parser)
         await discard_body(request, already_received=exc.received)
         raise _too_large(max_file_bytes) from None
     except MultiPartException:
+        _close_partial_files(parser)
         await drain_unread_body(request)
         raise _invalid("The multipart body is malformed") from None
     except ClientDisconnect:
+        _close_partial_files(parser)
         raise _invalid("Request body was not received in full") from None
+    except BaseException:
+        _close_partial_files(parser)
+        raise
 
     try:
         values = form.getlist(FILE_FIELD)
@@ -148,11 +154,20 @@ async def read_upload(request: Request, max_file_bytes: int) -> bytes:
         upload = values[0]
         if not isinstance(upload, UploadFile):
             raise _invalid("The file field must be a file upload")
-        upload.file.seek(0, 2)
-        size = upload.file.tell()
-        if size > max_file_bytes:
+        # UploadFile's async seek/read run in a thread once the part has spooled to disk,
+        # so a large file is never read on the event loop. One byte past the limit is
+        # enough to know the file is too large.
+        await upload.seek(0)
+        data = await upload.read(max_file_bytes + 1)
+        if len(data) > max_file_bytes:
             raise _too_large(max_file_bytes)
-        upload.file.seek(0)
-        return upload.file.read()
+        return data
     finally:
         await form.close()
+
+
+def _close_partial_files(parser: MultiPartParser) -> None:
+    """Close the temporary files of a parse that failed part-way. Starlette does this itself
+    in current versions; closing twice is harmless, so this does not depend on that."""
+    for file in getattr(parser, "_files_to_close_on_error", ()):
+        file.close()

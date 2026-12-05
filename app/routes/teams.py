@@ -27,6 +27,7 @@ import uuid
 from typing import Annotated, Any
 
 from psycopg import AsyncConnection
+from psycopg.errors import ForeignKeyViolation
 from pydantic import AfterValidator
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
@@ -34,7 +35,9 @@ from starlette.responses import JSONResponse, Response
 from app.auth import authenticate
 from app.errors import ApiError
 from app.http import StrictBody, format_timestamp, read_json_object
+from app.org_reads import member_snapshot
 from app.orgs import ANY_ROLE, OWNER, forbidden, not_found, require_member
+from app.pagination import finish_page, read_page
 from app.routes.auth import user_json
 from app.teams import MAX_DEPTH, TeamScope, load_scope, require_team_in_org
 from app.validation import Label, is_well_formed_id
@@ -55,6 +58,11 @@ TeamRole = Annotated[str, AfterValidator(_check_team_role)]
 class CreateTeamBody(StrictBody):
     name: Label
     parent_team_id: str | None = None  # omitted or null: a root team
+
+
+class PatchTeamBody(StrictBody):
+    name: Label = None  # type: ignore[assignment]  # explicit null is a 400
+    parent_team_id: str | None = None  # explicit null: make it a root team
 
 
 class AddTeamMemberBody(StrictBody):
@@ -101,6 +109,37 @@ _DELETE_TEAM_MEMBER = "DELETE FROM team_memberships WHERE team_id = %s AND user_
 
 _USER_KEYS = ("id", "email", "name", "created_at")
 
+_TEAMS_PAGE = f"""
+SELECT {_TEAM_COLUMNS}, seq FROM teams WHERE org_id = %s AND seq > %s ORDER BY seq LIMIT %s
+"""
+_TEAM = f"SELECT {_TEAM_COLUMNS} FROM teams WHERE id = %s AND org_id = %s"
+_TEAM_MEMBERS_PAGE = """
+SELECT u.id, u.email, u.name, u.created_at, tm.role, tm.seq
+FROM team_memberships tm JOIN users u ON u.id = tm.user_id
+WHERE tm.team_id = %s AND tm.seq > %s
+ORDER BY tm.seq
+LIMIT %s
+"""
+# The team and all its descendants, with depth relative to it (the team itself is 1).
+_SUBTREE = """
+WITH RECURSIVE sub (id, depth) AS (
+    SELECT id, 1 FROM teams WHERE id = %(team_id)s
+  UNION ALL
+    SELECT c.id, s.depth + 1
+    FROM sub s JOIN teams c ON c.parent_team_id = s.id
+    WHERE s.depth <= %(max_depth)s
+)
+SELECT id, depth FROM sub
+"""
+_UPDATE_TEAM = f"""
+UPDATE teams SET name = %s, parent_team_id = %s WHERE id = %s RETURNING {_TEAM_COLUMNS}
+"""
+_TEAM_IS_EMPTY = """
+SELECT NOT EXISTS (SELECT 1 FROM teams WHERE parent_team_id = %(id)s)
+   AND NOT EXISTS (SELECT 1 FROM events WHERE team_id = %(id)s)
+"""
+_DELETE_TEAM = "DELETE FROM teams WHERE id = %s"
+
 
 def team_json(row: tuple) -> dict[str, Any]:
     """The only serializer for a team."""
@@ -116,6 +155,14 @@ def team_json(row: tuple) -> dict[str, Any]:
 
 def team_member_json(team_id: str, user_row: tuple, role: str) -> dict[str, Any]:
     return {"team_id": team_id, "user": user_json(dict(zip(_USER_KEYS, user_row[:4]))), "role": role}
+
+
+def _cycle() -> ApiError:
+    return ApiError(400, "team_cycle", "A team cannot be moved under itself or one of its descendants")
+
+
+def _not_empty() -> ApiError:
+    return ApiError(409, "team_not_empty", "Delete or move the team's child teams and events first")
 
 
 def _too_deep() -> ApiError:
@@ -142,6 +189,22 @@ async def _level(conn: AsyncConnection, team_id: str) -> int:
     return (await cur.fetchone())[0]
 
 
+async def _subtree(conn: AsyncConnection, team_id: str) -> dict[str, int]:
+    """{team id: depth relative to team_id} for the team and every descendant."""
+    cur = await conn.execute(_SUBTREE, {"team_id": team_id, "max_depth": MAX_DEPTH})
+    return {r[0]: r[1] for r in await cur.fetchall()}
+
+
+async def _load_team(conn: AsyncConnection, team_id: str, org_id: str) -> tuple:
+    if not is_well_formed_id(team_id):
+        raise not_found()
+    cur = await conn.execute(_TEAM, (team_id, org_id))
+    row = await cur.fetchone()
+    if row is None:
+        raise not_found()
+    return row
+
+
 async def _require_team_member(conn: AsyncConnection, team_id: str, user_id: str) -> tuple:
     if not is_well_formed_id(user_id):
         raise not_found()
@@ -164,7 +227,9 @@ async def create_team(request: Request) -> JSONResponse:
     user = await authenticate(request)
     org_id = request.path_params["org_id"]
     async with request.app.state.pool.connection() as conn:
-        await require_member(conn, org_id, user, ANY_ROLE)
+        _role, scope = await _caller(conn, org_id, user)
+        if not scope.is_lead:
+            raise forbidden()  # neither an owner nor a lead of any team: can never create one
 
     body = await read_json_object(request, CreateTeamBody)
 
@@ -243,4 +308,102 @@ async def remove_team_member(request: Request) -> Response:
             if not scope.is_owner and len(await _user_team_ids(conn, org_id, target_id)) <= 1:
                 raise forbidden()  # only an org owner removes someone's last team (themselves too)
             await conn.execute(_DELETE_TEAM_MEMBER, (team_id, target_id))
+    return Response(status_code=204)
+
+
+async def list_teams(request: Request) -> JSONResponse:
+    user = await authenticate(request)
+    org_id = request.path_params["org_id"]
+    async with member_snapshot(request, org_id, user) as (conn, _role):
+        scope = f"org-teams:{org_id}"
+        page = read_page(request, scope)
+        cur = await conn.execute(_TEAMS_PAGE, (org_id, page.after, page.limit + 1))
+        rows = await cur.fetchall()
+    return JSONResponse(finish_page(request, scope, page, rows, seq_of=lambda r: r[-1], to_json=team_json))
+
+
+async def list_team_members(request: Request) -> JSONResponse:
+    user = await authenticate(request)
+    org_id = request.path_params["org_id"]
+    team_id = request.path_params["team_id"]
+    async with member_snapshot(request, org_id, user) as (conn, _role):
+        await require_team_in_org(conn, team_id, org_id)
+        scope = f"team-members:{team_id}"
+        page = read_page(request, scope)
+        cur = await conn.execute(_TEAM_MEMBERS_PAGE, (team_id, page.after, page.limit + 1))
+        rows = await cur.fetchall()
+    return JSONResponse(finish_page(
+        request, scope, page, rows, seq_of=lambda r: r[5],
+        to_json=lambda r: {"user": user_json(dict(zip(_USER_KEYS, r[:4]))), "role": r[4]},
+    ))
+
+
+async def patch_team(request: Request) -> JSONResponse:
+    user = await authenticate(request)
+    org_id = request.path_params["org_id"]
+    team_id = request.path_params["team_id"]
+    async with request.app.state.pool.connection() as conn:
+        role = await require_member(conn, org_id, user, ANY_ROLE)
+        await _load_team(conn, team_id, org_id)
+        if role != OWNER:
+            raise forbidden()
+
+    body = await read_json_object(request, PatchTeamBody)
+    sent = body.model_fields_set
+
+    async with request.app.state.pool.connection() as conn:
+        async with conn.transaction():
+            await conn.execute(_LOCK_ORG, (org_id,))
+            role = await require_member(conn, org_id, user, ANY_ROLE)
+            team = await _load_team(conn, team_id, org_id)
+            if role != OWNER:
+                raise forbidden()
+            current = dict(zip(_TEAM_KEYS, team))
+            name = body.name if "name" in sent else current["name"]
+            parent = body.parent_team_id if "parent_team_id" in sent else current["parent_team_id"]
+            if parent != current["parent_team_id"]:
+                if parent is not None:
+                    await require_team_in_org(conn, parent, org_id)
+                subtree = await _subtree(conn, team_id)
+                if parent is not None and parent in subtree:
+                    raise _cycle()  # the team itself or one of its descendants
+                # The deepest descendant after the move: parent's level + the subtree's height.
+                base = await _level(conn, parent) if parent is not None else 0
+                if base + max(subtree.values()) > MAX_DEPTH:
+                    raise _too_deep()
+            if name == current["name"] and parent == current["parent_team_id"]:
+                return JSONResponse({"team": team_json(team)})  # unchanged
+            cur = await conn.execute(_UPDATE_TEAM, (name, parent, team_id))
+            row = await cur.fetchone()
+    return JSONResponse({"team": team_json(row)})
+
+
+async def delete_team(request: Request) -> Response:
+    # No request body: anything sent is ignored, never parsed.
+    user = await authenticate(request)
+    org_id = request.path_params["org_id"]
+    team_id = request.path_params["team_id"]
+    async with request.app.state.pool.connection() as conn:
+        role = await require_member(conn, org_id, user, ANY_ROLE)
+        await _load_team(conn, team_id, org_id)
+        if role != OWNER:
+            raise forbidden()
+
+    try:
+        async with request.app.state.pool.connection() as conn:
+            async with conn.transaction():
+                await conn.execute(_LOCK_ORG, (org_id,))
+                role = await require_member(conn, org_id, user, ANY_ROLE)
+                await _load_team(conn, team_id, org_id)
+                if role != OWNER:
+                    raise forbidden()
+                cur = await conn.execute(_TEAM_IS_EMPTY, {"id": team_id})
+                if not (await cur.fetchone())[0]:
+                    raise _not_empty()
+                # Memberships go with the team (ON DELETE CASCADE); they never block deletion.
+                await conn.execute(_DELETE_TEAM, (team_id,))
+    except ForeignKeyViolation:
+        # An event (event creation does not take the org lock) or child team referenced the
+        # team after the emptiness check: the database refused the delete.
+        raise _not_empty() from None
     return Response(status_code=204)

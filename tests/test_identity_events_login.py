@@ -394,3 +394,45 @@ def test_db_assisted_verifier_failure_is_a_server_error_not_a_failed_login(local
         assert_error(reply, 500, "internal_error")
     assert _rows(db_sql, user.email) == 0
     assert int(db_sql(f"SELECT count(*) FROM sessions WHERE user_id = '{uid}'")) == sessions_before
+
+
+def test_db_assisted_success_rechecks_the_block_after_verifying(local_api, user, db_sql):
+    """F3: a correct login that passed the precheck is still 429 if ten mismatches completed
+    while it was verifying. Forced overlap, no timing: psql holds an ACCESS EXCLUSIVE lock on
+    `users`, so the login's precheck reads the window (0 failures) and then waits on its user
+    SELECT while holding the per-email lock. Once psql sees exactly that wait, it records ten
+    failures (stamped by the database clock) and commits; the precheck then passes, the
+    password verifies, and the success path must re-read the window and refuse. Success
+    records nothing and creates no session."""
+    import hashlib
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+
+    key = checked_key(user.email)
+    uid = checked_id(user.id)
+    lock = int.from_bytes(hashlib.sha256(b"gatehouse-login:" + key.encode()).digest()[:8], "big")
+    classid, objid = lock >> 32, lock & 0xFFFFFFFF
+    sessions_before = int(db_sql(f"SELECT count(*) FROM sessions WHERE user_id = '{uid}'"))
+    holder = (
+        "BEGIN; LOCK TABLE users IN ACCESS EXCLUSIVE MODE; "
+        "DO $$ DECLARE deadline timestamptz := clock_timestamp() + interval '20 seconds'; BEGIN "
+        "LOOP EXIT WHEN EXISTS (SELECT 1 FROM pg_locks w JOIN pg_locks a ON a.pid = w.pid "
+        "WHERE w.relation = 'users'::regclass AND NOT w.granted AND a.locktype = 'advisory' "
+        f"AND a.granted AND a.classid = {classid} AND a.objid = {objid}); "
+        "IF clock_timestamp() > deadline THEN RAISE EXCEPTION 'f3 probe: the login never waited'; END IF; "
+        "PERFORM pg_sleep(0.02); END LOOP; END $$; "
+        f"INSERT INTO login_attempts (email_key, attempted_at) SELECT '{key}', clock_timestamp() "
+        "FROM generate_series(1, 10); COMMIT;"
+    )
+    with ThreadPoolExecutor(1) as pool:
+        held = pool.submit(db_sql, holder)
+        deadline = time.monotonic() + 20
+        while db_sql("SELECT count(*) FROM pg_locks WHERE relation = 'users'::regclass "
+                     "AND mode = 'AccessExclusiveLock' AND granted") != "1":
+            assert time.monotonic() < deadline and not held.done(), "the users lock was not taken"
+            time.sleep(0.02)
+        reply = login(local_api, user.email, PASSWORD)
+        held.result()  # psql saw the login waiting, recorded ten failures and committed
+    assert_rate_limited(reply)
+    assert _rows(db_sql, user.email) == 10  # the refused success recorded nothing
+    assert int(db_sql(f"SELECT count(*) FROM sessions WHERE user_id = '{uid}'")) == sessions_before

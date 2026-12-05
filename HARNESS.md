@@ -25,7 +25,7 @@ Arjun relays the design and build reference between chats. The Opus tester obser
 
 ## Judge findings and retests
 
-Arjun starts Gemini Neo in the separate `judge-rehearsal` folder with the [judge prompt](docs/gemini-judge.md). The judge prepares cases immediately and runs them when Fable identifies the candidate SHA, service URL and ready scope. Arjun relays findings and fix handoffs between chats.
+Arjun starts Gemini Neon in the separate `judge-rehearsal` folder with the [judge prompt](docs/gemini-judge.md). The judge prepares cases immediately and runs them when Fable identifies the candidate SHA, service URL and ready scope. Arjun relays findings and fix handoffs between chats.
 
 | What Gemini observes | Who acts next | How the case is resolved |
 | --- | --- | --- |

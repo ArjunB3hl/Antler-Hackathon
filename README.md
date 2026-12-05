@@ -4,6 +4,27 @@ Gatehouse is the backend API for a multi-tenant event ticketing platform. Organi
 
 **Start here in T3 Code.** Open this repository, choose Claude Fable 5.2 at high effort, and paste the [Fable kickoff prompt](HARNESS.md#fable-kickoff-prompt). The first handoff is a running API with a persistent user that survives a Compose restart.
 
+## Integration status
+
+This section describes the integrated tree and takes precedence over the older route lists in the introduction and in [Known limitations](#known-limitations-and-submission). It covers the base (boot, registration, `/api/me`, org create and read, event create, ticket types, publishing, the public event read) plus every merged change area. 16 of the spec's 44 routes are mounted.
+
+| Area | Built | Not built yet | Details |
+| --- | --- | --- | --- |
+| Orders and payments | `POST /api/events/{eventId}/orders` (holds, idempotency, sales windows, zero-total orders) and `GET /api/orders/{orderId}`; migration `0005` | Pay, cancel, buyer and org order lists, `GET /api/me/tickets`, ledger read, background expiry sweep | [As built (slice 3, step A)](#as-built-slice-3-step-a) |
+| Identity and events | Signed-cursor pagination (`app/pagination.py`, migration `0006`); `POST /api/auth/login` with the login rate limit (migration `0003`); `POST /api/auth/logout`; `GET /api/orgs` | Member routes; org event list and detail; `PATCH` event and ticket type; public event list | [docs/as-built/identity-events.md](docs/as-built/identity-events.md) |
+| Door | Event covers: `PUT /api/orgs/{orgId}/events/{eventId}/cover`, `GET /api/events/{eventId}/cover`, `cover_url` on event objects (migration `0007`) | Check-in, attendee list, CSV import and export | [docs/as-built/door.md](docs/as-built/door.md) |
+| Webhooks | Webhook tables and the in-transaction producer API `app.webhooks.events.record_event` (migration `0008`); no route yet | Webhook routes, delivery, signing, retries, attempt history; producers do not call `record_event` yet | No as-built document yet |
+| Refunds, waitlist, event cancel | Nothing merged yet | Refunds, waitlist routes, event cancellation and its cascade | — |
+
+Running the full suite against a stack: `APP_BASE_URL` is required, because the newer test files refuse to run without it. Database-assisted tests take their command from `GATEHOUSE_COMPOSE` (older files) and `GATEHOUSE_PSQL` (newer files). Neither has a default, and the tests skip when it is unset:
+
+```sh
+export GATEHOUSE_COMPOSE="docker compose -p <project> -f docker-compose.yml -f <override>"
+export GATEHOUSE_PSQL="$GATEHOUSE_COMPOSE exec -T db psql -U gatehouse -d gatehouse"
+.venv/bin/python -m pip install -r requirements-test.txt -r requirements.txt   # the *_unit.py files that import the app need it
+APP_BASE_URL=http://127.0.0.1:<port> .venv/bin/python -m pytest -q tests/
+```
+
 ## Runtime contract
 
 From a fresh clone, `docker compose up` must bring up all dependencies and serve `GET http://localhost:8080/api/health` with HTTP 200 and `{"status":"ok"}` within 60 seconds. Keep data through `docker compose restart` and support a clean reset with `docker compose down -v` followed by `up`. Set the specified Compose defaults for `ORDER_HOLD_SECONDS` (600), `WEBHOOK_RETRY_BASE_SECONDS` (2) and `WEBHOOK_ALLOWED_HOSTS` (empty).
@@ -32,11 +53,35 @@ From a fresh clone, `docker compose up` must bring up all dependencies and serve
 
 **Orgs and the membership check.** Creating an org inserts the org and the creator's `owner` membership in one transaction; the unique index on `slug` decides duplicates, so two simultaneous creations of one slug end in one 201 and one 409 `slug_taken`. Every org-scoped handler goes through one helper, `app.orgs.require_member(conn, org_id, user, allowed_roles)`: a path id that is not a well-formed id, an unknown org and an org the caller does not belong to are all the same 404 `not_found`; a member whose role is not allowed gets 403 `forbidden`. It returns the caller's role, so a route where a missing sub-resource must answer 404 before a role check answers 403 can pass every role and check the role afterwards. The org object carries the caller's `role`.
 
-**Event state and the event-row lock.** Postgres owns all state. An event row owns its status (`draft`, `published`, `cancelled`). Every change to an event or to its ticket types runs in one transaction that first re-checks the caller's membership (holding that row `FOR SHARE`), then locks the event row with `SELECT ... FOR UPDATE`, then checks the status, then writes. That single lock serializes publish, edits, cancel and ticket-type changes for one event, so, for example, adding a ticket type cannot interleave with a cancel. Handlers check membership and that the event belongs to the org in the path first (404), release the connection, read and validate the body (400), and only then open the write transaction (409), so no pooled connection waits on a slow client. Publishing needs at least one ticket type (409 `no_ticket_types`), returns the event unchanged if it is already published, and refuses a cancelled event (409 `event_cancelled`). The public read returns only published events; draft, cancelled, unknown and malformed ids are all 404, and any `Authorization` header is ignored.
+**Event state and the event-row lock.** Postgres owns all state. An event row owns its status (`draft`, `published`, `cancelled`). Every change to an event or to its ticket types runs in one transaction that first re-checks the caller's membership (holding that row `FOR SHARE`), then locks the event row with `SELECT ... FOR NO KEY UPDATE`, then checks the status, then writes. That single lock serializes publish, edits, cancel and ticket-type changes for one event (orders take the same row `FOR SHARE`, which conflicts with it but not with other orders; `NO KEY UPDATE` rather than `UPDATE` so inserts of rows that reference the event by foreign key are not blocked), so, for example, adding a ticket type cannot interleave with a cancel. Handlers check membership and that the event belongs to the org in the path first (404), release the connection, read and validate the body (400), and only then open the write transaction (409), so no pooled connection waits on a slow client. Publishing needs at least one ticket type (409 `no_ticket_types`), returns the event unchanged if it is already published, and refuses a cancelled event (409 `event_cancelled`). The public read returns only published events; draft, cancelled, unknown and malformed ids are all 404, and any `Authorization` header is ignored.
 
 **Inventory counters.** A ticket-type row owns its inventory: `quantity`, plus `sold` and `held` counters with a database `CHECK (sold + held <= quantity)`, so Postgres itself refuses an oversell. `remaining = quantity - sold - held` is computed in SQL. `sold`, `held` and the internal `seq` ordering column are never returned. Prices and quantities are range-checked in the app before the database sees them (strict integers: `true`, `1.5` and `10.0` are rejected).
 
 **Time zones** (`app/timeutil.py`, standard library only, with the zone database pinned through the `tzdata` package). `timezone` must be an exact, case-sensitive member of `zoneinfo.available_timezones()`; no other string reaches `ZoneInfo`. Local times must be `YYYY-MM-DDTHH:MM` or `YYYY-MM-DDTHH:MM:SS` and a real date and time. The local time is attached to the zone with `fold=0`, converted to UTC and back: if the wall time does not survive the round trip it was skipped by a DST jump and the answer is 400 `invalid_local_time` (for example `2027-03-14T02:30` in `America/Toronto`). A repeated fall-back time resolves to the earlier instant (`2027-11-07T01:30` Toronto → `05:30:00Z`). `ends_at` must be after `starts_at`, compared as UTC instants. Local strings are stored and returned exactly as sent; `starts_at`/`ends_at` are returned in UTC. `sales_start`/`sales_end` need `Z` or an explicit offset and are normalised to UTC (fractional seconds are dropped so the stored value equals the returned one).
+
+### As built (slice 3, step A)
+
+**Routes.** `POST /api/events/{eventId}/orders` (needs `Authorization` and exactly one `Idempotency-Key` header) and `GET /api/orders/{orderId}` (the buyer, or any member of the event's org; anyone else 404). Handlers in `app/routes/orders.py`; serializers and ticket issuing in `app/orders.py`; idempotency records in `app/idempotency.py`; hold release and expiry in `app/inventory.py`; tables in `app/migrations/0005_orders.sql`.
+
+**Create-order order of checks.** 401 → replay → 404 → 400 → 409, and every check precedes every write:
+1. authenticate; read the key and body, holding any 400;
+2. if both parsed and a record exists for (caller, key) with the same fingerprint, return the stored response byte for byte (even if the event has since sold out);
+3. the event must be well-formed, exist and be published (404), then the held 400 is raised;
+4. every overdue pending order holding one of the requested ticket types is expired, in short batches of 100 looped until none remain (each its own transaction), so an expired hold never causes a false `sold_out` however many other overdue orders the event has;
+5. one transaction: a transaction-scoped advisory lock on a 64-bit hash of (caller, key), then the record is looked up again (replay, or a remembered conflict); the event row `FOR SHARE` (still published, else 404); the requested ticket-type rows `FOR NO KEY UPDATE` in ascending id in one statement (an id that is malformed, unknown or of another event → 400 `validation_error`; a summed quantity over `max_per_order` → 400 `max_per_order_exceeded`); then the 409s in order: `idempotency_conflict`, `sales_closed` (read with `clock_timestamp()` after the locks: before `sales_start`, at or after `sales_end`, or at or after the event's start), `sold_out`;
+6. only then writes: `held += qty` per type, the order (`pending`, `expires_at = now + ORDER_HOLD_SECONDS`, default 600), its items and the idempotency record holding the exact response text. A zero-total order is `paid` at once: `sold += qty`, one ticket per unit, no ledger entry.
+
+**Lock order.** Everywhere: idempotency advisory lock → event row → order row → ticket-type rows in ascending id. Two buyers whose orders name the same two types in opposite order therefore never deadlock (50 opposite-order pairs in the tests, no 5xx). The expiry sweep (`app.inventory.expire_due_orders`) locks due pending orders with `FOR NO KEY UPDATE SKIP LOCKED`, marks them `expired`, then releases the summed units per ticket type across the whole batch in one ascending pass, so it keeps the same order even when the batch's holds cross. As a backstop, both create-order transactions rerun from the start (up to 4 attempts) if Postgres ever aborts one as a deadlock victim or for serialization (`app/txretry.py`). The database `CHECK (sold + held <= quantity)` remains the last line of defence.
+
+**Idempotency.** Keys are scoped per user: the same key from two users makes two orders. The fingerprint is SHA-256 of canonical JSON of the event id and the lines merged per ticket type and sorted, so a replay with lines reordered or split (`[A×2]` vs `[A×1, A×1]`) is the same request. The same key with a different body, or for another event, → 409 `idempotency_conflict`. Only 201s are recorded, in the same transaction as the order; a request that fails (400, 409 `sold_out`, ...) records nothing and does not use up its key. Records are kept indefinitely (the spec asks for at least 24 hours).
+
+**Lines.** There is no cap on the number of raw lines: lines are merged per ticket type first, so one line of 150 and 150 lines of 1 are the same request (the 1 MiB body limit bounds the work); an empty `items` list is 400.
+
+**Reading an order.** `GET /api/orders/{orderId}` reads the order, its items and its tickets in one `REPEATABLE READ, READ ONLY` transaction, so a pay committing at the same moment is seen entirely or not at all.
+
+**Order shape.** `{"order": {...}, "tickets": [...]}`; the order has `id, user_id, event_id, status, items, total_cents, expires_at, card_last4, paid_at, created_at`, and `items` are `{ticket_type_id, quantity, unit_price_cents}` merged per type, listed in ticket-type creation order. Ticket codes are `secrets.token_urlsafe(24)` (192 random bits).
+
+**Ledger.** `ledger_entries` is append-only: a trigger refuses `UPDATE` and `DELETE`, and a unique partial index allows one payment entry per order. Payment and the ledger read arrive in step B; the background expiry sweep, cancel and the buyer and org order lists in step C (today expiry runs only as the per-event pre-step of create-order).
 
 ### Build order
 
@@ -69,10 +114,10 @@ The product tests run against the running Compose stack (default `http://127.0.0
 
 ```sh
 docker compose up -d --build
-.venv/bin/python -m pytest -q tests/
+APP_BASE_URL=http://127.0.0.1:8080 .venv/bin/python -m pytest -q tests/
 ```
 
-`tests/test_identity_unit.py`, `tests/test_logging_unit.py` and `tests/test_route_labels_unit.py` need no running stack (the last needs the app requirements, `pip install -r requirements.txt`, and is skipped without them); the other product tests do.
+`tests/test_identity_unit.py`, `tests/test_logging_unit.py`, `tests/test_route_labels_unit.py` and `tests/test_identity_events_pagination_unit.py` need no running stack (the last two need the app requirements, `pip install -r requirements.txt`, and are skipped without them); the other product tests do.
 
 To run against a stack on another address, set `APP_BASE_URL` (loopback only):
 
@@ -80,7 +125,7 @@ To run against a stack on another address, set `APP_BASE_URL` (loopback only):
 APP_BASE_URL=http://127.0.0.1:8080 .venv/bin/python -m pytest -q tests/
 ```
 
-`tests/test_events.py` covers orgs, events, ticket types, publishing and the public read. Two of its tests, named `test_db_assisted_*`, write directly to Postgres through `docker compose exec db psql` to reach states the API cannot create yet (a staff membership, a cancelled event). They use the compose command in `GATEHOUSE_COMPOSE` (for example `GATEHOUSE_COMPOSE="docker compose -p myproject -f docker-compose.yml -f my.override.yml"`); when it is unset they use plain `docker compose` only if `APP_BASE_URL` is also unset, and are skipped otherwise, so they never write into a different stack than the one under test. `tests/test_timeutil_unit.py` needs no running stack.
+`tests/test_events.py` covers orgs, events, ticket types, publishing and the public read. Two of its tests, named `test_db_assisted_*`, write directly to Postgres through `docker compose exec db psql` to reach states the API cannot create yet (a staff membership, a cancelled event). They use the compose command in `GATEHOUSE_COMPOSE` (for example `GATEHOUSE_COMPOSE="docker compose -p myproject -f docker-compose.yml -f my.override.yml"`); there is no default: when it is unset they are skipped with a reason naming the variable, so they never touch a stack other than the one under test (helper: `tests/db_assist.py`). `tests/test_orders.py` and `tests/test_events.py` skip as a whole unless `APP_BASE_URL` is set explicitly, so a forgotten variable never sends them to port 8080. `tests/test_orders.py` covers creating and reading orders (races, replay, all-or-nothing, validation, precedence, sales windows); its `test_db_assisted_*` tests read order, ticket, ledger and counter rows, backdate `expires_at` to reach expiry without waiting 10 minutes, insert overdue orders in bulk and add staff memberships. `tests/test_timeutil_unit.py` needs no running stack.
 
 Result on December 5, 2026 (slice 2 step 1, dev stack): `217 passed` (110 in `tests/test_events.py` including both database-assisted tests, 36 in `tests/test_timeutil_unit.py`, and the 71 earlier tests).
 

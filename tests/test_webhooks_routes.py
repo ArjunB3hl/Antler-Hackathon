@@ -16,7 +16,7 @@ import pytest
 from tests.http_harness import Request
 from tests.webhooks_support import (  # noqa: F401  (require_own_stack is an autouse fixture)
     ALLOWED_HOST, ATTEMPT_KEYS, WEBHOOK_KEYS, add_member, api_logs, assert_error, checked_id,
-    create_org, create_webhook, psql, register, require_own_stack,
+    create_org, create_webhook, psql, register, require_allow_listed_receiver, require_own_stack,
 )
 
 PUBLIC_URL = "https://93.184.215.14/hooks/gatehouse"   # a global IPv4 literal: no DNS needed
@@ -57,6 +57,7 @@ def test_create_returns_webhook_and_secret_once(local_api, owner_org):
 
 
 def test_allow_listed_host_is_exempt_case_insensitively(local_api, owner_org):
+    require_allow_listed_receiver(local_api)
     owner, org = owner_org
     for host in (ALLOWED_HOST, ALLOWED_HOST.upper()):
         reply = _post(local_api, owner, org, {"url": f"http://{host}:9/hook", "events": ["order.paid"]})
@@ -77,6 +78,15 @@ def test_allow_listed_host_is_exempt_case_insensitively(local_api, owner_org):
 def test_blocked_or_malformed_urls_are_400(local_api, owner_org, url):
     owner, org = owner_org
     assert_error(_post(local_api, owner, org, {"url": url, "events": ["order.paid"]}), 400, "validation_error")
+
+
+def test_unresolvable_host_is_accepted_but_approves_nothing(local_api, owner_org):
+    # UNVERIFIED (NXDOMAIN or timeout) is accepted at registration (open decision, see
+    # docs/decisions/webhooks.md); delivery re-resolves and fails closed every time.
+    owner, org = owner_org
+    reply = _post(local_api, owner, org, {"url": "https://nowhere.invalid/hook", "events": ["order.paid"]})
+    assert reply.status == 201
+    assert reply.json()["webhook"]["url"] == "https://nowhere.invalid/hook"
 
 
 @pytest.mark.parametrize("body", [

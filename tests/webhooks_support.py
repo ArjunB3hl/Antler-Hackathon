@@ -168,6 +168,17 @@ def create_webhook(api, user: User, org_id: str, url: str, events: list[str]) ->
     return Hook(data["webhook"]["id"], data["webhook"]["url"], data["secret"])
 
 
+def require_allow_listed_receiver(api) -> None:
+    """Skip unless the stack under test exempts ALLOWED_HOST (WEBHOOK_ALLOWED_HOSTS)."""
+    owner = register(api)
+    org_id = create_org(api, owner)
+    reply = api.send(Request("POST", f"/api/orgs/{org_id}/webhooks",
+                             {"url": f"http://{ALLOWED_HOST}:9/probe", "events": ["order.paid"]}, owner.auth))
+    if reply.status == 400:
+        pytest.skip(f"start the stack under test with WEBHOOK_ALLOWED_HOSTS including {ALLOWED_HOST}")
+    assert reply.status == 201
+
+
 def api_logs() -> str:
     result = subprocess.run([*compose_prefix(), "logs", "--no-color", "api"], cwd=REPO_ROOT,
                             capture_output=True, text=True, timeout=60)

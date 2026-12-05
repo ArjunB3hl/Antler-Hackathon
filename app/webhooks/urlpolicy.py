@@ -34,6 +34,7 @@ import enum
 import ipaddress
 import re
 import socket
+import threading
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from urllib.parse import urlsplit
@@ -249,13 +250,29 @@ def resolve_host_blocking(host: str, port: int) -> list[IPAddress]:
 
 
 def resolve_with_timeout(host: str, port: int, timeout: float = RESOLVE_TIMEOUT_SECONDS) -> list[IPAddress]:
-    """Resolve from a plain (non-async) thread, giving up after `timeout`. Raises ResolutionFailed."""
-    future = _RESOLVER.submit(resolve_host_blocking, host, port)
-    try:
-        return future.result(timeout=timeout)
-    except TimeoutError:
-        future.cancel()
-        raise ResolutionFailed() from None
+    """Resolve from a plain (non-async) thread, giving up after `timeout`. Raises ResolutionFailed.
+
+    Each lookup runs in its own short-lived daemon thread, so it never queues behind other
+    lookups (a tenant's black-holed names cannot use up a healthy receiver's attempts) and the
+    clock starts when the lookup starts. A lookup that outlives the timeout finishes on its own.
+    """
+    outcome: dict[str, object] = {}
+
+    def lookup() -> None:
+        try:
+            outcome["addresses"] = resolve_host_blocking(host, port)
+        except ResolutionFailed:
+            outcome["failed"] = True
+        except Exception:
+            outcome["failed"] = True
+
+    thread = threading.Thread(target=lookup, name="webhook-dns-delivery", daemon=True)
+    thread.start()
+    thread.join(timeout)
+    addresses = outcome.get("addresses")
+    if thread.is_alive() or not addresses:
+        raise ResolutionFailed()
+    return addresses  # type: ignore[return-value]
 
 
 async def resolve_host(host: str, port: int, timeout: float = RESOLVE_TIMEOUT_SECONDS) -> list[IPAddress]:

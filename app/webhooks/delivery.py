@@ -60,6 +60,8 @@ SEND_TIMEOUT_SECONDS = 5.0
 LEASE_SECONDS = 15  # > resolve (2 s) + send (5 s) budget, so a live send never loses its lease
 MAX_IN_FLIGHT = 16  # sends per worker process at once; also the sender thread count
 IDLE_POLL_SECONDS = 0.2
+POOL_MAX_SIZE = 4
+POOL_WAIT_SECONDS = 10.0  # < LEASE_SECONDS: a record that waits this long still holds its lease
 MAX_ERROR_BACKOFF_SECONDS = 10.0
 MAX_RESPONSE_BYTES = 4096
 USER_AGENT = "Gatehouse-Webhooks/1"
@@ -262,7 +264,7 @@ def outcome_for(status_code: int | None, attempt: int, base: float) -> tuple[str
 
 
 async def claim_due(pool: Any, limit: int) -> list[Claim]:
-    async with pool.connection(timeout=5) as conn:
+    async with pool.connection(timeout=POOL_WAIT_SECONDS) as conn:
         async with conn.transaction():
             cur = await conn.execute(_CLAIM, (limit,))
             rows = await cur.fetchall()
@@ -273,7 +275,7 @@ async def record_outcome(pool: Any, claim: Claim, status_code: int | None, base:
     """Write the attempt and the new state, only if this worker still holds the lease."""
     attempt = claim.attempts + 1
     status, delay = outcome_for(status_code, attempt, base)
-    async with pool.connection(timeout=5) as conn:
+    async with pool.connection(timeout=POOL_WAIT_SECONDS) as conn:
         async with conn.transaction():
             cur = await conn.execute(
                 _RECORD_OUTCOME,
@@ -286,7 +288,7 @@ async def record_outcome(pool: Any, claim: Claim, status_code: int | None, base:
 
 
 async def close_for_deleted_webhook(pool: Any, claim: Claim) -> None:
-    async with pool.connection(timeout=5) as conn:
+    async with pool.connection(timeout=POOL_WAIT_SECONDS) as conn:
         async with conn.transaction():
             await conn.execute(_CLOSE_FOR_DELETED, (claim.delivery_id, claim.lease_until))
 
@@ -376,7 +378,7 @@ def _default_pool() -> Any:
     return AsyncConnectionPool(
         conninfo_for(load_settings().database),
         min_size=1,
-        max_size=3,
+        max_size=POOL_MAX_SIZE,
         open=False,
         check=AsyncConnectionPool.check_connection,
     )

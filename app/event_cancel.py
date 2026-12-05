@@ -114,6 +114,10 @@ async def cancel_event_cascade(conn: AsyncConnection, event_row: tuple) -> dict[
             await record_event(
                 conn, org_id=org_id, event_type=ORDER_REFUNDED,
                 data={"order": order_json(row, items[row[0]])},
+                ticketing_event_id=event_id,
             )
-    await record_event(conn, org_id=org_id, event_type=EVENT_CANCELLED, data={"event": event})
+    await record_event(
+        conn, org_id=org_id, event_type=EVENT_CANCELLED, data={"event": event},
+        ticketing_event_id=event_id,
+    )
     return event

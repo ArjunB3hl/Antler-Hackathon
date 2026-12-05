@@ -1,18 +1,21 @@
-"""POST /api/orgs/{orgId}/orders/{orderId}/refunds (owner only).
+"""POST /api/orgs/{orgId}/orders/{orderId}/refunds (org owner, or a lead of the order's event).
 
 Handler order (the spec's precedence 401, 404, 403, 400, 409). Unlike create-order, a replay
 is never returned before authorization (Astra, REFUND-REPLAY): a demoted former owner
 replaying their own old key gets 403, a removed one 404, and nothing is written.
 1. authenticate (401);
 2. read the Idempotency-Key header and the body, HOLDING any 400 until step 5;
-3. the caller's CURRENT membership (non-member or unknown org 404), the order must be an
-   order for an event of this org (404), then the role: staff 403;
+3. in one read-only snapshot: the caller's CURRENT membership (non-member or unknown org
+   404), the order must be an order for an event of this org (404), then the team scope
+   (app.refunds.refund_denial, Addendum A): the caller must cover the event (else the same
+   404) and be the org owner or lead it now (else 403);
 4. replay: a stored record for (caller, key) with the same fingerprint is returned verbatim;
 5. raise the held 400; malformed ticket ids are 400 (they cannot be tickets of the order);
 6. ONE transaction (rerun if Postgres picks it as a deadlock victim, app/txretry.py):
-   advisory lock on (caller, key), membership re-checked FOR SHARE (404/403), record
-   re-checked (replay, or remember a conflict), then app.refunds.refund_tickets, then the
-   idempotency record with the exact response text.
+   advisory lock on (caller, key), membership FOR SHARE, the order's event FOR SHARE with its
+   team_id read under that lock, the scope re-checked (`load_scope` in this transaction),
+   only then the record re-checked (replay, or remember a conflict), then
+   app.refunds.refund_tickets, then the idempotency record with the exact response text.
 
 Idempotency keys share the per-user table and advisory lock of app.idempotency with orders:
 a key is scoped per user across both routes. The fingerprint carries an operation tag, the
@@ -33,8 +36,9 @@ from app import idempotency
 from app.auth import authenticate
 from app.errors import ApiError
 from app.http import StrictBody, read_json_object
-from app.orgs import ANY_ROLE, OWNER, OWNER_ONLY, forbidden, not_found, require_member
-from app.refunds import refund_tickets
+from app.orgs import ANY_ROLE, not_found, require_member
+from app.refunds import lock_event_of_order, refund_denial, refund_tickets
+from app.teams import load_scope
 from app.txretry import with_deadlock_retry
 from app.validation import is_well_formed_id
 
@@ -51,8 +55,8 @@ class RefundBody(StrictBody):
     ticket_ids: Annotated[list[str], AfterValidator(_ticket_ids)]
 
 
-_ORDER_IN_ORG = """
-SELECT 1 FROM orders o JOIN events e ON e.id = o.event_id
+_TEAM_OF_ORDER_EVENT = """
+SELECT e.team_id FROM orders o JOIN events e ON e.id = o.event_id
 WHERE o.id = %s AND e.org_id = %s
 """
 
@@ -62,7 +66,12 @@ async def _refund(
 ) -> Response:
     async with conn.transaction():
         await idempotency.lock(conn, user["id"], key)
-        await require_member(conn, org_id, user, OWNER_ONLY, lock=True)
+        # Role and scope re-checked under the membership and event locks, before any replay.
+        role = await require_member(conn, org_id, user, ANY_ROLE, lock=True)
+        team_id = await lock_event_of_order(conn, order_id, org_id)
+        denial = refund_denial(await load_scope(conn, org_id, user["id"], role), team_id)
+        if denial is not None:
+            raise denial
         stored = await idempotency.lookup(conn, user["id"], key)
         conflict = None
         if stored is not None:
@@ -106,16 +115,21 @@ async def create_refund(request: Request) -> Response:
             }
         )
 
-    # 3. 404 (org membership, then the order), then 403 -- all before any replay.
+    # 3. 404 (org membership, then the order), 404 (event not covered), 403 (neither owner nor
+    #    lead of the event) -- all in one snapshot, all before any replay.
     async with pool.connection() as conn:
-        role = await require_member(conn, org_id, user, ANY_ROLE)
-        if not is_well_formed_id(order_id):
-            raise not_found()
-        cur = await conn.execute(_ORDER_IN_ORG, (order_id, org_id))
-        if await cur.fetchone() is None:
-            raise not_found()
-    if role != OWNER:
-        raise forbidden()
+        async with conn.transaction():
+            await conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+            role = await require_member(conn, org_id, user, ANY_ROLE)
+            if not is_well_formed_id(order_id):
+                raise not_found()
+            cur = await conn.execute(_TEAM_OF_ORDER_EVENT, (order_id, org_id))
+            row = await cur.fetchone()
+            if row is None:
+                raise not_found()
+            denial = refund_denial(await load_scope(conn, org_id, user["id"], role), row[0])
+    if denial is not None:
+        raise denial
 
     # 4. Replay (only for an authorized caller).
     if held_error is None:

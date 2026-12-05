@@ -253,3 +253,44 @@ def send_many(api, requests: list[Request]) -> list:
 
     with ThreadPoolExecutor(max_workers=len(requests)) as pool:
         return list(pool.map(go, requests))
+
+
+# --- Addendum A: teams (through the spec's team routes) -------------------------------------
+
+
+def create_team(api, shop: Shop, name: str, parent_team_id: str | None = None) -> str:
+    body = {"name": name}
+    if parent_team_id is not None:
+        body["parent_team_id"] = parent_team_id
+    reply = api.send(Request("POST", f"/api/orgs/{shop.org_id}/teams", body, shop.owner.auth()))
+    assert reply.status == 201, reply.status
+    return reply.json()["team"]["id"]
+
+
+def add_team_member(api, shop: Shop, team_id: str, user: User, role: str) -> None:
+    reply = api.send(Request("POST", f"/api/orgs/{shop.org_id}/teams/{team_id}/members",
+                             {"user_id": user.id, "role": role}, shop.owner.auth()))
+    assert reply.status == 201, reply.status
+
+
+def remove_team_member(api, shop: Shop, team_id: str, user: User) -> None:
+    reply = api.send(Request("DELETE", f"/api/orgs/{shop.org_id}/teams/{team_id}/members/{user.id}",
+                             headers=shop.owner.auth()))
+    assert reply.status == 204, reply.status
+
+
+def team_event(api, shop: Shop, team_id: str | None, quantity: int = 10, price: int = 1000) -> tuple[str, str]:
+    """A published event of the shop's org with `team_id` (None: no team); returns (event id, tt id)."""
+    body = {"title": "Team show", "timezone": "UTC",
+            "starts_at_local": "2030-06-01T19:00", "ends_at_local": "2030-06-01T23:00", "team_id": team_id}
+    reply = api.send(Request("POST", f"/api/orgs/{shop.org_id}/events", body, shop.owner.auth()))
+    assert reply.status == 201, reply.status
+    event_id = reply.json()["event"]["id"]
+    assert reply.json()["event"]["team_id"] == team_id
+    reply = api.send(Request("POST", f"/api/orgs/{shop.org_id}/events/{event_id}/ticket-types",
+                             {"name": "GA", "price_cents": price, "quantity": quantity}, shop.owner.auth()))
+    assert reply.status == 201
+    tt = reply.json()["ticket_type"]["id"]
+    reply = api.send(Request("POST", f"/api/orgs/{shop.org_id}/events/{event_id}/publish", headers=shop.owner.auth()))
+    assert reply.status == 200
+    return event_id, tt

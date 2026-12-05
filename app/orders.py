@@ -178,6 +178,7 @@ INSERT INTO tickets (id, order_id, event_id, ticket_type_id, holder_email, holde
 VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
 """
 _SEATS_OF_ORDER = "SELECT ticket_type_id, id, label FROM seats WHERE order_id = %s ORDER BY seq"
+TICKET_INSERT_BATCH = 500
 
 
 async def issue_tickets(
@@ -202,18 +203,25 @@ async def issue_tickets(
     seats: dict[str, list[tuple[str, str]]] = {}
     for tt, seat_id, label in await cur.fetchall():
         seats.setdefault(tt, []).append((seat_id, label))
-    for item in items:
-        ticket_type_id, quantity, price = item[0], item[1], item[2]
-        extra = tuple(item[3:6])
-        discount, fee, tax = extra + (0, 0, 0)[len(extra):]
-        type_seats = seats.get(ticket_type_id, [])
-        for n in range(quantity):
-            seat_id, label = type_seats[n] if n < len(type_seats) else (None, None)
-            await conn.execute(
-                _INSERT_TICKET,
-                (
+    # Batched: one pipeline round trip per TICKET_INSERT_BATCH rows, not one per ticket, so the
+    # time the transaction holds the event and ticket-type locks does not grow with a network
+    # round trip per unit. Rows are sent in order, so `seq` keeps the unit order.
+    batch: list[tuple] = []
+    async with conn.cursor() as ins:
+        for item in items:
+            ticket_type_id, quantity, price = item[0], item[1], item[2]
+            extra = tuple(item[3:6])
+            discount, fee, tax = extra + (0, 0, 0)[len(extra):]
+            type_seats = seats.get(ticket_type_id, [])
+            for n in range(quantity):
+                seat_id, label = type_seats[n] if n < len(type_seats) else (None, None)
+                batch.append((
                     str(uuid.uuid4()), order_id, event_id, ticket_type_id, holder_email,
                     holder_email_key, holder_name, secrets.token_urlsafe(24), price,
                     price - discount, fee, tax, seat_id, label,
-                ),
-            )
+                ))
+                if len(batch) >= TICKET_INSERT_BATCH:
+                    await ins.executemany(_INSERT_TICKET, batch)
+                    batch = []
+        if batch:
+            await ins.executemany(_INSERT_TICKET, batch)

@@ -53,6 +53,14 @@ from app.webhooks.events import record_event
 EXPIRY_BATCH = 100
 
 
+# A type's summed quantity is clamped here. Anything this large is over every max_per_order
+# (at most 1,000), so it is refused with the same 400 max_per_order_exceeded as before; the
+# clamp only keeps the sum and the idempotency fingerprint a bounded integer (two lines of
+# 4,300 digits and 1 used to end in an unhandled error while fingerprinting).
+MAX_TYPE_QUANTITY = 2_147_483_647
+MAX_ORDER_SEATS = 5_000  # the most seats a ticket type can have (app.routes.events.MAX_SEATS)
+
+
 def _positive(value: int) -> int:
     if value < 1:
         raise ValueError("must be an integer of at least 1")
@@ -107,6 +115,7 @@ class Basket:
         self.quantities: dict[str, int] = {}
         self.seats: dict[str, list[str]] = {}   # tt -> seat label keys, sorted
         self.duplicate_seat = False
+        self.too_many_seats = False
         self.mixed = False
         seen_by_type: dict[str, set[str]] = {}
         for line in body.items:
@@ -115,7 +124,8 @@ class Basket:
                 self.mixed = True  # neither or both: 400 validation_error
                 continue
             if line.quantity is not None:
-                self.quantities[tt] = self.quantities.get(tt, 0) + line.quantity
+                self.quantities[tt] = min(
+                    self.quantities.get(tt, 0) + line.quantity, MAX_TYPE_QUANTITY)
             else:
                 # The list keeps every key (fingerprint, duplicate handling); the set beside it
                 # makes the membership test O(1), so a line of 100,000 labels stays linear.
@@ -128,6 +138,10 @@ class Basket:
                     seen.add(key)
                     keys.append(key)
         for keys in self.seats.values():
+            # More labels than any ticket type can have seats cannot all exist: refused as a
+            # held 400 before any row lock is taken or any seat is looked up.
+            if len(keys) > MAX_ORDER_SEATS:
+                self.too_many_seats = True
             keys.sort()
         if set(self.quantities) & set(self.seats):
             self.mixed = True
@@ -435,6 +449,8 @@ async def create_order(request: Request) -> Response:
                 "Each line sends either quantity or seats, and a ticket type one of them")
         elif basket.duplicate_seat:
             held_error = _validation("The same seat appears twice in this order")
+        elif basket.too_many_seats:
+            held_error = _validation("A seat does not exist for this ticket type")
 
     # 3. Replay before anything else is checked.
     if held_error is None:

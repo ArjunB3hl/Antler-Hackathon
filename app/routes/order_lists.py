@@ -24,7 +24,7 @@ from app.orders import (
     order_json,
     ticket_holder_key, ticket_json,
 )
-from app.pagination import finish_page, read_page
+from app.pagination import Page, finish_page, read_page
 
 _READ_ONLY_SNAPSHOT = "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY"
 
@@ -90,6 +90,22 @@ async def _orders_page(conn, rows: list[tuple]) -> tuple[list[tuple], dict[str, 
     return rows, items
 
 
+# The most tickets one page of GET /api/me/orders loads. A page stops early (with a
+# next_cursor) once the orders already on it carry this many units; the first order is always
+# returned whole. Ordinary pages (up to 100 orders of a few tickets each) are never shortened.
+PAGE_TICKET_BUDGET = 5_000
+
+
+def _within_ticket_budget(rows: list[tuple], items: dict[str, list[tuple]]) -> int:
+    """How many of `rows` (in order) fit PAGE_TICKET_BUDGET units; at least one."""
+    total = 0
+    for n, row in enumerate(rows):
+        total += sum(item[1] for item in items.get(row[0], ()))
+        if n and total > PAGE_TICKET_BUDGET:
+            return n
+    return len(rows)
+
+
 def _split_orders_items(flat: list[tuple]) -> tuple[list[tuple], dict[str, list[tuple]]]:
     """Rows of _ORG_ORDERS_WITH_ITEMS -> (order rows in seq order, items by order id)."""
     rows: list[tuple] = []
@@ -122,9 +138,16 @@ async def my_orders(request: Request) -> JSONResponse:
         async with conn.transaction():
             await conn.execute(_READ_ONLY_SNAPSHOT)
             cur = await conn.execute(_MY_ORDERS, (user["id"], page.after, page.limit + 1))
-            rows, items = await _orders_page(conn, await cur.fetchall())
-            if rows:
-                cur = await conn.execute(_TICKETS_OF_ORDERS, ([row[0] for row in rows],))
+            rows = await cur.fetchall()
+            # Only the orders that will be returned are hydrated: never the lookahead row, and
+            # no more orders than fit the page's ticket budget (see _within_ticket_budget).
+            head, items = await _orders_page(conn, rows[: page.limit])
+            kept = _within_ticket_budget(head, items)
+            if kept < len(head):
+                rows, page = rows[: kept + 1], Page(limit=kept, after=page.after)
+            head = head[:kept]
+            if head:
+                cur = await conn.execute(_TICKETS_OF_ORDERS, ([row[0] for row in head],))
                 for ticket in await cur.fetchall():
                     tickets[ticket[1]].append(ticket)  # TICKET_COLUMNS: order_id second
     viewer_key = email_key(user["email"])

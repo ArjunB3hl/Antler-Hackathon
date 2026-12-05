@@ -1,0 +1,130 @@
+"""Attendee CSV: parsing an import file and writing a spreadsheet-safe export.
+
+Import (`parse_import`): UTF-8 with or without a BOM, any newline style, the csv
+module's quoting. The header names the columns `email`, `name`, `ticket_type` (any
+order, surrounding whitespace and letter case ignored, no other column). Blank lines
+are skipped and not counted; `row` in an error counts the remaining data rows from 1.
+Cells are trimmed of surrounding whitespace, then checked with the registration rules
+for email and name. Reasons are fixed text and never repeat a submitted value.
+
+Export (`export_csv`): the csv module quotes commas, quotes and newlines; any cell
+whose first character is `=`, `+`, `-`, `@`, tab or carriage return is prefixed with
+a single quote so Excel and Google Sheets show it as text, never run it as a formula.
+"""
+
+from __future__ import annotations
+
+import csv
+import io
+from collections.abc import Iterable
+from dataclasses import dataclass, field
+
+from app.errors import ApiError
+from app.routes.auth import _check_email, _check_name
+
+MAX_IMPORT_BYTES = 1_048_576
+MAX_IMPORT_ROWS = 1_000
+IMPORT_COLUMNS = ("email", "name", "ticket_type")
+EXPORT_COLUMNS = ("ticket_id", "email", "name", "ticket_type", "status", "checked_in_at")
+
+_FORMULA_STARTS = ("=", "+", "-", "@", "\t", "\r")
+
+# The csv module refuses fields over 128 KiB by default. A file is at most 1 MiB, so a
+# single over-long cell is a row error (bad name, unknown ticket type), not a broken file.
+csv.field_size_limit(MAX_IMPORT_BYTES + 1)
+
+
+@dataclass(frozen=True)
+class ImportRow:
+    number: int  # data row, counted from 1
+    email: str = field(repr=False)
+    name: str = field(repr=False)
+    ticket_type: str = field(repr=False)
+
+
+@dataclass
+class ParsedImport:
+    rows: list[ImportRow]  # rows that passed the column, email and name checks
+    errors: list[dict]  # [{"row": n, "reason": "..."}]
+
+
+def _invalid(message: str) -> ApiError:
+    return ApiError(400, "validation_error", message)
+
+
+def _decode(data: bytes) -> str:
+    try:
+        text = data.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        raise _invalid("The file is not valid UTF-8") from None
+    if "\x00" in text:
+        raise _invalid("The file contains NUL characters")
+    return text
+
+
+def parse_import(data: bytes) -> ParsedImport:
+    """Check the file as a whole (400 / 413) and each row's own fields.
+
+    Ticket-type names are resolved by the caller, against the event, inside its
+    transaction. Raises 400 validation_error for a file that is not UTF-8, has no
+    header or a wrong header, or that the csv module cannot read; 413
+    payload_too_large for more than MAX_IMPORT_ROWS data rows.
+    """
+    text = _decode(data)
+    try:
+        lines = [row for row in csv.reader(io.StringIO(text, newline=""))]
+    except csv.Error:
+        raise _invalid("The file is not valid CSV") from None
+
+    lines = [row for row in lines if any(cell.strip() for cell in row)]
+    if not lines:
+        raise _invalid("The file has no header row")
+    header = [cell.strip().lower() for cell in lines[0]]
+    if len(header) != len(IMPORT_COLUMNS) or set(header) != set(IMPORT_COLUMNS):
+        raise _invalid("The header row must be exactly: email, name, ticket_type")
+    data_lines = lines[1:]
+    if len(data_lines) > MAX_IMPORT_ROWS:
+        raise ApiError(
+            413, "payload_too_large", f"The file has more than {MAX_IMPORT_ROWS:,} data rows"
+        )
+
+    position = {column: header.index(column) for column in IMPORT_COLUMNS}
+    rows: list[ImportRow] = []
+    errors: list[dict] = []
+    for number, cells in enumerate(data_lines, start=1):
+        if len(cells) != len(IMPORT_COLUMNS):
+            errors.append({"row": number, "reason": "wrong number of columns (expected 3)"})
+            continue
+        values = {column: cells[position[column]].strip() for column in IMPORT_COLUMNS}
+        try:
+            _check_email(values["email"])
+        except ValueError as exc:
+            errors.append({"row": number, "reason": f"email {exc}"})
+            continue
+        try:
+            _check_name(values["name"])
+        except ValueError as exc:
+            errors.append({"row": number, "reason": f"name {exc}"})
+            continue
+        if not values["ticket_type"]:
+            errors.append({"row": number, "reason": "ticket_type is required"})
+            continue
+        rows.append(ImportRow(number, values["email"], values["name"], values["ticket_type"]))
+    return ParsedImport(rows, errors)
+
+
+def safe_cell(value: str) -> str:
+    """Neutralize a cell a spreadsheet would read as a formula."""
+    if value.startswith(_FORMULA_STARTS):
+        return "'" + value
+    return value
+
+
+def export_csv(rows: Iterable[Iterable[str]]) -> str:
+    """Header plus one line per row; every cell passes through `safe_cell`."""
+    out = io.StringIO()
+    writer = csv.writer(out, quoting=csv.QUOTE_MINIMAL, lineterminator="\r\n")
+    writer.writerow(EXPORT_COLUMNS)
+    for row in rows:
+        writer.writerow([safe_cell(cell) for cell in row])
+    return out.getvalue()

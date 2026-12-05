@@ -15,7 +15,8 @@ from starlette.responses import JSONResponse
 from app.auth import authenticate
 from app.errors import ApiError
 from app.http import StrictBody, format_timestamp, read_json_object
-from app.orgs import ANY_ROLE, OWNER, require_member
+from app.org_reads import member_snapshot
+from app.orgs import OWNER
 from app.pagination import finish_page, read_page
 from app.validation import Label, Slug
 
@@ -79,8 +80,7 @@ async def create_org(request: Request) -> JSONResponse:
 async def get_org(request: Request) -> JSONResponse:
     user = await authenticate(request)
     org_id = request.path_params["org_id"]
-    async with request.app.state.pool.connection() as conn:
-        role = await require_member(conn, org_id, user, ANY_ROLE)
+    async with member_snapshot(request, org_id, user) as (conn, role):
         cur = await conn.execute(_SELECT_ORG, (org_id,))
         row = await cur.fetchone()
     org = dict(zip(("id", "name", "slug", "created_at"), row))

@@ -309,6 +309,17 @@ def test_db_assisted_successes_record_nothing(local_api, user, db_sql):
     assert _rows(db_sql, user.email) == 0
 
 
+def _set_age(db_sql, email: str, seconds: int, oldest_only: bool = False) -> None:
+    """Set rows to exactly `seconds` old by the database clock (independent of host speed)."""
+    key = checked_key(email)
+    where = f"email_key = '{key}'"
+    if oldest_only:
+        where += (f" AND id = (SELECT id FROM login_attempts WHERE email_key = '{key}' "
+                  "ORDER BY attempted_at, id LIMIT 1)")
+    db_sql(f"UPDATE login_attempts SET attempted_at = clock_timestamp() - interval '{int(seconds)} seconds' "
+           f"WHERE {where}")
+
+
 def test_db_assisted_recovery_when_one_failure_leaves_the_window(local_api, db_sql):
     right, wrong_case = register(local_api), register(local_api)
     for u in (right, wrong_case):
@@ -322,18 +333,18 @@ def test_db_assisted_recovery_when_one_failure_leaves_the_window(local_api, db_s
 
 def test_db_assisted_window_edges(local_api, user, db_sql):
     fail_times(local_api, user.email, 10)
-    _age_rows(db_sql, user.email, 55)  # every row 55 s old: still inside
+    _set_age(db_sql, user.email, 55)  # every row 55 s old: still inside
     retry = assert_rate_limited(login(local_api, user.email, PASSWORD))
-    assert 1 <= retry <= 6  # the oldest leaves in about 5 s
-    _age_rows(db_sql, user.email, 6)  # now 61 s old: outside
+    assert 1 <= retry <= 5  # the oldest leaves in (at most) 5 s, rounded up
+    _set_age(db_sql, user.email, 61)  # every row 61 s old: outside
     assert login(local_api, user.email, PASSWORD).status == 200
 
 
 def test_db_assisted_retry_after_follows_the_oldest_row(local_api, user, db_sql):
     fail_times(local_api, user.email, 10)
-    _age_rows(db_sql, user.email, 30, oldest_only=True)
+    _set_age(db_sql, user.email, 30, oldest_only=True)  # the others are younger
     retry = assert_rate_limited(login(local_api, user.email, PASSWORD))
-    assert 29 <= retry <= 31
+    assert 29 <= retry <= 30  # 60 - 30 s, rounded up; minus at most the request's own latency
 
 
 def test_db_assisted_expired_token_is_401(local_api, user, db_sql):
@@ -369,3 +380,15 @@ def test_db_assisted_failed_session_insert_records_no_failure(local_api, user, d
     assert _rows(db_sql, user.email) == 0
     fail_times(local_api, user.email, 10)  # still ten failures needed
     assert_rate_limited(login(local_api, user.email, PASSWORD))
+
+
+def test_db_assisted_verifier_failure_is_a_server_error_not_a_failed_login(local_api, user, db_sql):
+    """Astra LOGIN-VERIFY: an invalid stored hash is a 500, records nothing, creates no session."""
+    uid = checked_id(user.id)
+    sessions_before = int(db_sql(f"SELECT count(*) FROM sessions WHERE user_id = '{uid}'"))
+    db_sql(f"UPDATE users SET password_hash = 'not-a-valid-argon2-hash' WHERE id = '{uid}'")
+    for password in (PASSWORD, WRONG):
+        reply = login(local_api, user.email, password)
+        assert_error(reply, 500, "internal_error")
+    assert _rows(db_sql, user.email) == 0
+    assert int(db_sql(f"SELECT count(*) FROM sessions WHERE user_id = '{uid}'")) == sessions_before

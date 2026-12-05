@@ -23,7 +23,9 @@ from starlette.responses import JSONResponse
 from app.auth import authenticate
 from app.errors import ApiError
 from app.http import StrictBody, format_timestamp, read_json_object
+from app.org_reads import member_snapshot
 from app.orgs import ANY_ROLE, not_found, require_member
+from app.pagination import finish_page, read_page
 from app.timeutil import TimeInputError, event_instants, parse_instant
 from app.validation import (
     Description,
@@ -302,4 +304,254 @@ async def public_event(request: Request) -> JSONResponse:
             ticket_types = await cur.fetchall()
     return JSONResponse(
         {"event": event_json(event), "ticket_types": [ticket_type_json(t) for t in ticket_types]}
+    )
+
+
+# --- identity-events area: org list and detail, PATCH, public list ----------------------
+#
+# PATCH changes only the fields sent (`model_fields_set`). A field sent as null is a 400,
+# except `sales_start` / `sales_end`, where null clears the bound. Rules that depend on the
+# stored row (time zones, end after start, sales window) are judged on the RESULTING
+# combination inside the event-row lock, before the 409 checks (spec order 400 then 409).
+# Lock order (shared rules, contract 5): membership row (FOR SHARE) -> event row ->
+# ticket-type row, every exclusive lock FOR NO KEY UPDATE.
+
+# Defaults of None are never validated, so an explicit JSON null fails the strict type: 400.
+class PatchEventBody(StrictBody):
+    title: Label = None  # type: ignore[assignment]
+    description: Description = None  # type: ignore[assignment]
+    timezone: TimeZoneName = None  # type: ignore[assignment]
+    starts_at_local: LocalTime = None  # type: ignore[assignment]
+    ends_at_local: LocalTime = None  # type: ignore[assignment]
+
+
+class PatchTicketTypeBody(StrictBody):
+    name: Label = None  # type: ignore[assignment]
+    price_cents: PriceCents = None  # type: ignore[assignment]
+    quantity: Quantity = None  # type: ignore[assignment]
+    max_per_order: MaxPerOrder = None  # type: ignore[assignment]
+    sales_start: str | None = None  # null clears the bound
+    sales_end: str | None = None
+
+
+_EVENT_FIELDS = ("title", "description", "timezone", "starts_at_local", "ends_at_local")
+_TICKET_TYPE_FIELDS = ("name", "price_cents", "quantity", "max_per_order", "sales_start", "sales_end")
+
+_ORG_EVENTS_PAGE = (
+    f"SELECT {EVENT_COLUMNS}, seq FROM events WHERE org_id = %s AND seq > %s ORDER BY seq LIMIT %s"
+)
+_ORG_EVENT = f"SELECT {EVENT_COLUMNS} FROM events WHERE id = %s AND org_id = %s"
+_PUBLIC_EVENTS_PAGE = (
+    f"SELECT {EVENT_COLUMNS}, seq FROM events "
+    "WHERE status = 'published' AND seq > %s ORDER BY seq LIMIT %s"
+)
+# One indexed query (events_org_published_seq_idx, migration 0010); no per-row queries.
+_PUBLIC_ORG_EVENTS_PAGE = (
+    f"SELECT {EVENT_COLUMNS}, seq FROM events "
+    "WHERE org_id = (SELECT id FROM organizations WHERE slug = %s) "
+    "AND status = 'published' AND seq > %s ORDER BY seq LIMIT %s"
+)
+_TICKET_TYPE_IN_EVENT = "SELECT 1 FROM ticket_types WHERE id = %s AND event_id = %s"
+_LOCK_TICKET_TYPE = (
+    "SELECT name, price_cents, quantity, max_per_order, sales_start, sales_end, sold, held "
+    "FROM ticket_types WHERE id = %s AND event_id = %s FOR NO KEY UPDATE"
+)
+_UPDATE_EVENT = f"""
+UPDATE events
+SET title = %s, description = %s, timezone = %s, starts_at_local = %s, ends_at_local = %s,
+    starts_at = %s, ends_at = %s
+WHERE id = %s
+RETURNING {EVENT_COLUMNS}
+"""
+_UPDATE_TICKET_TYPE = f"""
+UPDATE ticket_types
+SET name = %s, price_cents = %s, quantity = %s, max_per_order = %s,
+    sales_start = %s, sales_end = %s
+WHERE id = %s
+RETURNING {TICKET_TYPE_COLUMNS}
+"""
+_SELECT_TICKET_TYPE = f"SELECT {TICKET_TYPE_COLUMNS} FROM ticket_types WHERE id = %s"
+
+
+def _event_value(event_row: tuple, key: str) -> Any:
+    return event_row[_EVENT_KEYS.index(key)]
+
+
+async def _require_ticket_type_in_event(conn: AsyncConnection, tt_id: str, event_id: str) -> None:
+    """404 unless the ticket type exists AND belongs to this event."""
+    if not is_well_formed_id(tt_id):
+        raise not_found()
+    cur = await conn.execute(_TICKET_TYPE_IN_EVENT, (tt_id, event_id))
+    if await cur.fetchone() is None:
+        raise not_found()
+
+
+def _parse_bound(name: str, value: str | None) -> datetime | None:
+    if value is None:
+        return None
+    try:
+        return parse_instant(value)
+    except ValueError as exc:
+        raise _invalid(f"Invalid request body: {name} {exc}") from None
+
+
+async def list_org_events(request: Request) -> JSONResponse:
+    user = await authenticate(request)
+    org_id = request.path_params["org_id"]
+    async with member_snapshot(request, org_id, user) as (conn, _role):
+        scope = f"org-events:{org_id}"
+        page = read_page(request, scope)
+        cur = await conn.execute(_ORG_EVENTS_PAGE, (org_id, page.after, page.limit + 1))
+        rows = await cur.fetchall()
+    return JSONResponse(
+        finish_page(request, scope, page, rows, seq_of=lambda r: r[-1], to_json=event_json)
+    )
+
+
+async def get_org_event(request: Request) -> JSONResponse:
+    user = await authenticate(request)
+    org_id = request.path_params["org_id"]
+    event_id = request.path_params["event_id"]
+    async with member_snapshot(request, org_id, user) as (conn, _role):
+        if not is_well_formed_id(event_id):
+            raise not_found()
+        cur = await conn.execute(_ORG_EVENT, (event_id, org_id))
+        event = await cur.fetchone()
+        if event is None:
+            raise not_found()
+        cur = await conn.execute(_TICKET_TYPES_OF_EVENT, (event_id,))
+        ticket_types = await cur.fetchall()
+    return JSONResponse(
+        {"event": event_json(event), "ticket_types": [ticket_type_json(t) for t in ticket_types]}
+    )
+
+
+async def patch_event(request: Request) -> JSONResponse:
+    user = await authenticate(request)
+    org_id = request.path_params["org_id"]
+    event_id = request.path_params["event_id"]
+    async with request.app.state.pool.connection() as conn:
+        await require_member(conn, org_id, user, EDITORS)
+        await _require_event_in_org(conn, event_id, org_id)
+
+    body = await read_json_object(request, PatchEventBody)
+    sent = body.model_fields_set
+
+    async with request.app.state.pool.connection() as conn:
+        async with conn.transaction():
+            await require_member(conn, org_id, user, EDITORS, lock=True)
+            event = await _lock_event(conn, event_id, org_id)
+            merged = {
+                key: getattr(body, key) if key in sent else _event_value(event, key)
+                for key in _EVENT_FIELDS
+            }
+            # 400s on the resulting combination come before the 409 (spec order).
+            try:
+                starts_at, ends_at = event_instants(
+                    merged["timezone"], merged["starts_at_local"], merged["ends_at_local"]
+                )
+            except TimeInputError as exc:
+                raise _time_error(exc) from None
+            if _status(event) == "cancelled":
+                raise _event_cancelled()
+            if not sent:
+                return JSONResponse({"event": event_json(event)})  # empty PATCH: no-op
+            cur = await conn.execute(
+                _UPDATE_EVENT,
+                (
+                    merged["title"], merged["description"], merged["timezone"],
+                    merged["starts_at_local"], merged["ends_at_local"], starts_at, ends_at,
+                    event_id,
+                ),
+            )
+            row = await cur.fetchone()
+    return JSONResponse({"event": event_json(row)})
+
+
+async def patch_ticket_type(request: Request) -> JSONResponse:
+    user = await authenticate(request)
+    org_id = request.path_params["org_id"]
+    event_id = request.path_params["event_id"]
+    tt_id = request.path_params["tt_id"]
+    async with request.app.state.pool.connection() as conn:
+        await require_member(conn, org_id, user, EDITORS)
+        await _require_event_in_org(conn, event_id, org_id)
+        await _require_ticket_type_in_event(conn, tt_id, event_id)
+
+    body = await read_json_object(request, PatchTicketTypeBody)
+    sent = body.model_fields_set
+    new_start = _parse_bound("sales_start", body.sales_start) if "sales_start" in sent else None
+    new_end = _parse_bound("sales_end", body.sales_end) if "sales_end" in sent else None
+
+    async with request.app.state.pool.connection() as conn:
+        async with conn.transaction():
+            await require_member(conn, org_id, user, EDITORS, lock=True)
+            event = await _lock_event(conn, event_id, org_id)
+            cur = await conn.execute(_LOCK_TICKET_TYPE, (tt_id, event_id))
+            current = await cur.fetchone()
+            if current is None:
+                raise not_found()
+            name, price, quantity, max_per_order, start, end, sold, held = current
+            if "name" in sent:
+                name = body.name
+            if "price_cents" in sent:
+                price = body.price_cents
+            if "quantity" in sent:
+                quantity = body.quantity
+            if "max_per_order" in sent:
+                max_per_order = body.max_per_order
+            if "sales_start" in sent:
+                start = new_start
+            if "sales_end" in sent:
+                end = new_end
+            if start is not None and end is not None and end <= start:
+                raise _invalid("Invalid request body: sales_end must be after sales_start")
+            if _status(event) == "cancelled":
+                raise _event_cancelled()
+            if quantity < sold + held:
+                raise ApiError(
+                    409, "quantity_below_sold",
+                    "quantity cannot be lower than the tickets already sold or held",
+                )
+            if not sent:
+                cur = await conn.execute(_SELECT_TICKET_TYPE, (tt_id,))
+            else:
+                cur = await conn.execute(
+                    _UPDATE_TICKET_TYPE, (name, price, quantity, max_per_order, start, end, tt_id)
+                )
+            row = await cur.fetchone()
+    return JSONResponse({"ticket_type": ticket_type_json(row)})
+
+
+def _public_org_filter(request: Request) -> tuple[bool, str | None]:
+    """(filtered, slug). A repeated `org` is 400; a value that cannot be a slug matches nothing."""
+    values = request.query_params.getlist("org")
+    if not values:
+        return False, None
+    if len(values) != 1:
+        raise _invalid("org must be given at most once")
+    return True, values[0]
+
+
+async def list_public_events(request: Request) -> JSONResponse:
+    # No authentication; any Authorization header is ignored.
+    filtered, slug = _public_org_filter(request)
+    scope = f"public-events:org:{slug}" if filtered else "public-events"
+    page = read_page(request, scope)
+    if filtered and not _is_slug(slug):
+        return JSONResponse({"items": [], "next_cursor": None})  # unknown slug: empty list
+    async with request.app.state.pool.connection() as conn:
+        if filtered:
+            cur = await conn.execute(_PUBLIC_ORG_EVENTS_PAGE, (slug, page.after, page.limit + 1))
+        else:
+            cur = await conn.execute(_PUBLIC_EVENTS_PAGE, (page.after, page.limit + 1))
+        rows = await cur.fetchall()
+    return JSONResponse(
+        finish_page(request, scope, page, rows, seq_of=lambda r: r[-1], to_json=event_json)
+    )
+
+
+def _is_slug(value: str | None) -> bool:
+    return value is not None and 3 <= len(value) <= 40 and all(
+        c in "abcdefghijklmnopqrstuvwxyz0123456789-" for c in value
     )

@@ -202,11 +202,23 @@ def test_lying_filename_and_content_type_do_not_matter(live):
     assert b"evil" not in served.body
 
 
-def test_refused_upload_keeps_the_previous_cover(live):
-    first = png_bytes(200)
+def test_rejected_uploads_preserve_the_previous_cover_bytes_and_type(live):
+    first = jpeg_bytes(300)
     assert upload(live, first).status == 200
-    assert upload(live, b"GIF89a" + b"\x00" * 10).status == 400
-    assert get(live.get_path).body == first
+    rejected = [
+        upload(live, b"GIF89a" + b"\x00" * 10),  # 400 unsupported_media_type
+        upload(live, b""),  # 400 empty
+        upload(live, png_bytes(MAX + 1)),  # 413
+        send_multipart(live.put_path, [("image", "a.png", "image/png", png_bytes())],
+                       live.owner, method="PUT"),  # 400 no file field
+        send_raw("PUT", live.put_path, png_bytes(),
+                 {"Content-Type": "image/png", **live.owner.auth}),  # 400 not multipart
+    ]
+    assert [r.status for r in rejected] == [400, 400, 413, 400, 400]
+    served = get(live.get_path)
+    assert served.status == 200
+    assert served.body == first
+    assert served.headers["content-type"] == "image/jpeg"
 
 
 # --- size limits ----------------------------------------------------------------------------

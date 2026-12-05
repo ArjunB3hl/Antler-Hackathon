@@ -1,8 +1,13 @@
 """Inventory release and order expiry: the only code that gives held units back.
 
-`release_inventory` is the ONE function that decrements `held` when units are released
-(expiry, order cancel, and later refunds and event cancellation). The waitlist slice will
-make it promote waiting buyers first; nothing else may decrement `held` on release.
+`release_inventory` is the ONE function that decrements `held` when a pending order's units
+are released (expiry and order cancel), and it hands them to `app.waitlist.on_inventory_released`
+in the same transaction. Refunds and event cancellation keep their own counters (refunds call
+the hook themselves; event cancel resets counters without it).
+
+Public names and signatures here are FROZEN (others import them): `release_inventory`,
+`release_order_holds`, `expire_order`, `expire_due_orders`, `expire_due_orders_of_event`,
+`expire_due_holds_for`. Add, never rename, remove or change parameters.
 
 Lock order (global): idempotency advisory lock -> organization -> membership -> event row ->
 order rows (ascending id) -> ticket-type rows (ascending id) -> ticket rows. Exclusive row
@@ -12,6 +17,8 @@ locks are FOR NO KEY UPDATE.
 from __future__ import annotations
 
 from psycopg import AsyncConnection
+
+from app.waitlist import on_inventory_released
 
 _RELEASE = "UPDATE ticket_types SET held = held - %s WHERE id = %s"
 
@@ -59,13 +66,19 @@ ORDER BY ticket_type_id
 
 
 async def release_inventory(conn: AsyncConnection, ticket_type_id: str, units: int) -> None:
-    """Give `units` held units of a ticket type back. Caller holds the order row lock.
+    """Give `units` held units of a ticket type back, then offer them to the waitlist.
+
+    The caller holds the event row FOR SHARE (taken before the order lock) and the order row
+    lock, inside one transaction for one event.
 
     Callers must not assume `held` is unchanged afterwards: the waitlist hook may create new
     holds for waiting buyers under the same ticket-type row lock.
     """
     await conn.execute(_RELEASE, (units, ticket_type_id))
-    # WAITLIST: await on_inventory_released(conn, ticket_type_id, units)
+    # Still holding the ticket-type row lock (taken by the UPDATE) and, from the caller, the
+    # event row FOR SHARE: released units go to waiting buyers before anyone else can take
+    # them. The hook never takes the event lock itself.
+    await on_inventory_released(conn, ticket_type_id, units)
 
 
 async def release_order_holds(conn: AsyncConnection, order_id: str) -> None:
@@ -118,3 +131,10 @@ async def expire_due_holds_for(
     await conn.execute(_LOCK_EVENT_SHARE, (event_id,))
     cur = await conn.execute(_DUE_FOR_TYPES, (event_id, ticket_type_ids, limit))
     return await _expire_locked(conn, [row[0] for row in await cur.fetchall()])
+
+
+async def expire_due_orders(conn: AsyncConnection, *, event_id: str, limit: int = 100) -> int:
+    """Supported public name (door's CSV import calls it): the same as
+    `expire_due_orders_of_event` -- event row FOR SHARE, then up to `limit` due pending orders
+    of that ONE event, skipping rows another transaction holds. Returns how many expired."""
+    return await expire_due_orders_of_event(conn, event_id=event_id, limit=limit)

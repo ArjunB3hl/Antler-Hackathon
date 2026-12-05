@@ -14,6 +14,8 @@ from app.routes.orders import ORDER_ROUTES
 from app.routes.identity_events import IDENTITY_EVENTS_ROUTES
 from app.routes.door import DOOR_ROUTES
 from app.routes.orgs import create_org, get_org
+from app.routes.refunds_waitlist import REFUNDS_WAITLIST_ROUTES
+from app.webhooks.routes import WEBHOOK_ROUTES
 
 api_routes = [
     Route("/health", health, methods=["GET"]),
@@ -28,4 +30,6 @@ api_routes = [
     *ORDER_ROUTES,
     *IDENTITY_EVENTS_ROUTES,
     *DOOR_ROUTES,
+    *REFUNDS_WAITLIST_ROUTES,
+    *WEBHOOK_ROUTES,
 ]

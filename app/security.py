@@ -15,7 +15,7 @@ import secrets
 
 import anyio
 from argon2 import PasswordHasher
-from argon2.exceptions import Argon2Error, InvalidHashError
+from argon2.exceptions import VerifyMismatchError
 
 HASH_CONCURRENCY = 2
 
@@ -34,12 +34,17 @@ async def hash_password(password: str, limiter: anyio.CapacityLimiter) -> str:
 async def verify_password(
     password_hash: str, password: str, limiter: anyio.CapacityLimiter
 ) -> bool:
-    """One argon2 verification in a worker thread. Any failure mode is simply False."""
+    """One argon2 verification in a worker thread: True on a match, False on a mismatch.
+
+    Only VerifyMismatchError means "wrong password". Any other failure (an invalid stored
+    hash, a backend error) propagates to the sanitized 500 path, so it is never recorded
+    as a failed login and never creates a session (Astra LOGIN-VERIFY).
+    """
 
     def check() -> bool:
         try:
             return _hasher.verify(password_hash, password)
-        except (Argon2Error, InvalidHashError, ValueError):
+        except VerifyMismatchError:
             return False
 
     return await anyio.to_thread.run_sync(check, limiter=limiter)

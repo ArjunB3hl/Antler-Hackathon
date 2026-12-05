@@ -215,6 +215,29 @@ new draft is created therefore sees either the page as it stood while they were 
 /api/orgs/{orgId}`, `GET /api/orgs/{orgId}/events` and the event detail; the other areas'
 org lists can use it the same way.
 
+## Runtime role (hardening A3: `app/runtime_role.py`, `app/migrate.py`, `docker-compose.yml`)
+
+- **Two roles.** `gatehouse` (the postgres image's bootstrap superuser) owns the schema and runs
+  migrations in the one-shot `migrate` service. `gatehouse_app` is what the API logs in as:
+  LOGIN, NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS, member of no role,
+  owner of nothing; CONNECT, USAGE on `public`, DML on every table but `schema_migrations`,
+  USAGE/SELECT on sequences, the same via `ALTER DEFAULT PRIVILEGES FOR ROLE gatehouse`. CREATE
+  on `public` and TEMPORARY on the database are revoked from PUBLIC.
+- **Every boot.** `migrate` waits for `db` healthy, applies migrations, then (same advisory lock
+  as the migrations, one transaction) creates or ALTERs the role, revokes any membership and
+  re-applies the grants, and exits 0. `api` starts only on `service_completed_successfully`.
+- **Password.** Generated once (`secrets.token_hex(32)`) into `appsecret:/run/gatehouse-app/
+  db_password` (mode 0400, uid 10001, written with O_EXCL + rename), then re-asserted unchanged
+  on every boot, so `docker compose restart` keeps a running API's pool valid. The role
+  statement carries only the SCRAM-SHA-256 verifier from `PGconn.encrypt_password`.
+- **Mounts.** `migrate`: `dbsecret` (ro, via `group_add: 70`) and `appsecret` (rw). `api`:
+  `appsecret` only, read-only; no owner user, no bootstrap password file, no `group_add`.
+- **Upgrade.** An existing volume needs nothing: the new `appsecret` volume starts empty, the
+  first `migrate` run creates the role and its password, and the data is untouched.
+- **Test.** `tests/test_identity_events_runtime_role.py` (DB-assisted through
+  `GATEHOUSE_PSQL`): the API's connections log in as `gatehouse_app`, its attributes,
+  membership and ownership, its privileges, and DDL refused under `SET LOCAL ROLE`.
+
 ## How to test
 
 ```

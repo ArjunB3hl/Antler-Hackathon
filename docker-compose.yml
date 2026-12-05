@@ -1,5 +1,7 @@
-# Gatehouse stack: Postgres plus the API. `docker compose up` from the repo root starts both.
-# The database password is generated on first boot into the dbsecret volume and is never stored in this repo.
+# Gatehouse stack: Postgres, a one-shot migrator and the API. `docker compose up` from the repo
+# root starts all three. Both database passwords are generated on first boot into volumes and are
+# never stored in this repo: the owner (bootstrap) password in dbsecret, which only db and migrate
+# mount, and the API's runtime-role password in appsecret, which migrate writes and api reads.
 name: gatehouse
 
 services:
@@ -43,17 +45,49 @@ services:
       timeout: 3s
       retries: 60
 
+  # One-shot: applies migrations as the owner role, then creates or re-asserts the API's own role
+  # (gatehouse_app: no DDL, no superuser) and its grants, on every boot, and exits 0.
+  migrate:
+    build: .
+    command: ["python", "-m", "app.migrate"]
+    restart: "no"
+    depends_on:
+      db:
+        condition: service_healthy
+    # Gid 70 is the postgres group in the alpine image, so the migrator can read the 0440 owner
+    # password file.
+    group_add:
+      - "70"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    init: true
+    environment:
+      DATABASE_HOST: db
+      DATABASE_PORT: "5432"
+      DATABASE_NAME: gatehouse
+      DATABASE_USER: gatehouse
+      DATABASE_PASSWORD_FILE: /run/gatehouse/db_password
+      RUNTIME_DATABASE_USER: gatehouse_app
+      RUNTIME_DATABASE_PASSWORD_FILE: /run/gatehouse-app/db_password
+    volumes:
+      - dbsecret:/run/gatehouse:ro
+      - appsecret:/run/gatehouse-app
+    networks:
+      - backend
+
   api:
     build: .
     restart: unless-stopped
     depends_on:
       db:
         condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
     ports:
       - "8080:8080"
-    # Gid 70 is the postgres group in the alpine image, so the API can read the 0440 password file.
-    group_add:
-      - "70"
     # Lets a webhook receiver on the Docker host be reached as host.docker.internal on Linux too
     # (Docker Desktop provides the name already). It is still subject to WEBHOOK_ALLOWED_HOSTS.
     extra_hosts:
@@ -73,10 +107,11 @@ services:
       DATABASE_HOST: db
       DATABASE_PORT: "5432"
       DATABASE_NAME: gatehouse
-      DATABASE_USER: gatehouse
-      DATABASE_PASSWORD_FILE: /run/gatehouse/db_password
+      # The API's own role; the owner role and its password are not in this container.
+      DATABASE_USER: gatehouse_app
+      DATABASE_PASSWORD_FILE: /run/gatehouse-app/db_password
     volumes:
-      - dbsecret:/run/gatehouse:ro
+      - appsecret:/run/gatehouse-app:ro
     networks:
       - backend
       - default
@@ -93,3 +128,4 @@ networks:
 volumes:
   pgdata:
   dbsecret:
+  appsecret:

@@ -2,8 +2,8 @@
 
 Plants fresh random markers (and the real signing secret obtained at runtime) where a secret
 or attacker-controlled text could reach a log line, then counts their occurrences in the
-api container log (which also holds the migrator's output, since the migrator runs in that
-container before the server) and in the db container log. Prints one line per case with
+api container log (together with the one-shot migrate service's log, where the migrator
+runs since hardening A3) and in the db container log. Prints one line per case with
 counts only, never a marker, a secret or a marker-bearing URL. Exit status: 0 when every
 count is 0 and every request got its expected status, 1 otherwise, 2 for a setup problem.
 
@@ -212,7 +212,7 @@ class Report:
         self.cases.append((label, markers, problems or []))
 
     def finish(self, prefix: list[str], since: str) -> int:
-        api_log, db_log = logs(prefix, "api"), logs(prefix, "db")
+        api_log, db_log = logs(prefix, "api") + logs(prefix, "migrate"), logs(prefix, "db")
         # Control: this run's own access lines (route templates, never ids) must be readable,
         # or a 0 below proves nothing. W2 and W4 alone write four of these.
         recent = run(prefix, "logs", "--no-color", "--since", since, "api")

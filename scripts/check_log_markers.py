@@ -20,8 +20,9 @@ ends on a fresh, healthy volume.
 
 Every marker is a fresh random string, placed where a secret or forged text would go.
 Marker counts are reported separately for three sources: the `api` service's container
-log, the `db` service's container log, and the output of the one-off migrator runs of
-item 7. Only counts and fixed labels are printed, never a marker or log content.
+log, the `db` service's container log, and the migrator output (the boot-time `migrate`
+service's container log plus the one-off `migrate` runs of item 7; since hardening A3 the
+migrator runs in its own one-shot service, not in the api container). Only counts and fixed labels are printed, never a marker or log content.
 Standard library only. Exit status 0 means every check passed.
 """
 
@@ -300,7 +301,7 @@ def run_migrator(run: Run, migrations_dir: Path | None) -> tuple[int, str]:
     args = ["run", "--rm", "--no-deps", "-T"]
     if migrations_dir is not None:
         args += ["-v", f"{migrations_dir}:/srv/gatehouse/app/migrations:ro"]
-    result = run.compose(*args, "api", "python", "-m", "app.migrate", check=False)
+    result = run.compose(*args, "migrate", "python", "-m", "app.migrate", check=False)
     output = result.stdout + result.stderr
     run.migrator_output.append(output)
     return result.returncode, output
@@ -367,7 +368,7 @@ def report(run: Run) -> None:
     api = run.api_log
     db = "".join(run.db_log_parts)
     migrator = "".join(run.migrator_output)
-    print("marker counts per source (api container log / db container log / one-off migrator output):")
+    print("marker counts per source (api container log / db container log / migrate service output):")
     for item, markers in run.markers.items():
         a, d, m = count(api, markers), count(db, markers), count(migrator, markers)
         print(f"      item {item}: {len(markers)} marker(s) -> api={a} db={d} migrator={m}")
@@ -419,9 +420,11 @@ def main() -> int:
     if options.db_outage:
         item_6(run)
     run.api_log = run.logs("api")
+    run.migrator_output.append(run.logs("migrate"))  # the boot-time one-shot migrator
     if options.migrations:
         run.db_log_parts.append(run.logs("db"))  # items 1-6, before `down -v` discards it
         item_7(run)
+        run.migrator_output.append(run.logs("migrate"))  # the fresh volume's boot migrator
     else:
         run.db_log_parts.append(run.logs("db"))
     report(run)

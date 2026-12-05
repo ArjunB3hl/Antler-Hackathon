@@ -27,6 +27,7 @@ import psycopg
 from app.config import ConfigError, load_settings
 from app.db import DatabaseUnavailable, MigrationRefused, conninfo_for, connect_with_retry
 from app.logging_setup import LOGGING_CONFIG, escape_text
+from app.runtime_role import ensure_runtime_role, runtime_settings
 
 MIGRATIONS_DIR = Path(__file__).resolve().parent / "migrations"
 # Arbitrary constant shared by every migrator. It must never change once used.
@@ -143,9 +144,12 @@ def main() -> int:
     logging.config.dictConfig(LOGGING_CONFIG)
     try:
         settings = load_settings()
+        runtime = runtime_settings()
         conninfo = conninfo_for(settings.database)
         with connect_with_retry(conninfo) as conn:
             applied = apply_migrations(conn)
+            # Hardening A3: after the migrations, on every boot, re-assert the API's own role.
+            created = ensure_runtime_role(conn, *runtime) if runtime is not None else None
     except Exception as exc:
         print(escape_text(describe_failure(exc)), file=sys.stderr)
         return 1
@@ -153,6 +157,8 @@ def main() -> int:
         print(f"applied migrations: {', '.join(applied)}")
     else:
         print("migrations: schema is up to date")
+    if created is not None:
+        print(f"runtime role {runtime[0]}: {'created' if created else 'present'}, grants applied")
     return 0
 
 

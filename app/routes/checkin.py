@@ -2,13 +2,14 @@
 
 Order: authenticate (401); membership and event-in-org (404); body (400); then one
 transaction, following the global lock order (membership -> event -> ticket):
-membership re-checked FOR SHARE; event row FOR SHARE, status re-read (cancelled ->
-409 event_cancelled; a concurrent cancellation takes this row FOR NO KEY UPDATE, so it
-is ordered wholly before or after us and nothing of ours lands after it); the ticket
-row found through the unique index on `code` (scoped to this event) and locked
-FOR NO KEY UPDATE; its status re-read from the locked row and judged (`valid` ->
-check in, `checked_in` -> 409 already_checked_in, `void` -> 409 ticket_void, no row
--> 404); then the write `WHERE id = %s AND status = 'valid'`. A refund locks the same
+membership re-checked FOR SHARE; event row FOR SHARE with its status read (a
+concurrent cancellation takes this row FOR NO KEY UPDATE, so it is ordered wholly
+before or after us and nothing of ours lands after it); the ticket row found through
+the unique index on `code` (scoped to this event) and locked FOR NO KEY UPDATE; its
+status re-read from the locked row and judged in the spec's order: no row -> 404,
+`void` -> 409 ticket_void, `checked_in` -> 409 already_checked_in, still `valid` on a
+cancelled event -> 409 event_cancelled (a fallback: the cancel cascade voids every
+ticket), otherwise check in; then the write `WHERE id = %s AND status = 'valid'`. A refund locks the same
 row the same way, so a check-in racing a refund has exactly one winner and a void
 ticket is never checked in. Twenty scanners with one code queue on the row lock;
 the first checks in and the rest re-read `checked_in`. Codes are compared only by
@@ -82,8 +83,6 @@ async def check_in(request: Request) -> JSONResponse:
             event = await cur.fetchone()
             if event is None:
                 raise not_found()
-            if event[0] == "cancelled":  # judged under the event lock (CANCEL-LOCK)
-                raise ApiError(409, "event_cancelled", "The event is cancelled")
             cur = await conn.execute(_LOCK_TICKET, (code, event_id))
             locked = await cur.fetchone()
             if locked is None:
@@ -93,6 +92,10 @@ async def check_in(request: Request) -> JSONResponse:
                 raise _already_checked_in()
             if status == "void":
                 raise ApiError(409, "ticket_void", "This ticket is void")
+            if event[0] == "cancelled":
+                # Judged under the event lock (CANCEL-LOCK). The cancel cascade voids every
+                # ticket, so a still-valid ticket here is a fallback that is never checked in.
+                raise ApiError(409, "event_cancelled", "The event is cancelled")
             cur = await conn.execute(_CHECK_IN, (ticket_id,))
             row = await cur.fetchone()
             if row is None:  # cannot happen while the row lock is held; never a 200

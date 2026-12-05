@@ -93,7 +93,7 @@ def test_png_upload_returns_cover_url_and_serves_bytes(local_api, live):
     assert served.headers["content-type"] == "image/png"
     assert served.headers["x-content-type-options"] == "nosniff"
     assert served.headers["content-disposition"] == "inline"
-    assert served.headers["content-security-policy"] == "default-src 'none'; sandbox"
+    assert served.headers["content-security-policy"] == "default-src 'none'; sandbox; frame-ancestors 'none'"
 
 
 def test_jpeg_upload_is_served_as_jpeg(live):

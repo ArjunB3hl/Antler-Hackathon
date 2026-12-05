@@ -36,7 +36,7 @@ _JPEG_SOI = b"\xff\xd8\xff"
 # Served with the image. nosniff and Cache-Control are set globally (app.main).
 _COVER_HEADERS = {
     "Content-Disposition": "inline",
-    "Content-Security-Policy": "default-src 'none'; sandbox",
+    "Content-Security-Policy": "default-src 'none'; sandbox; frame-ancestors 'none'",
 }
 
 

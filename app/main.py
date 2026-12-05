@@ -4,8 +4,9 @@ Run as: python -m app.serve (uvicorn with Gatehouse's logging configuration).
 Migrations are applied first by `python -m app.migrate` (see the Dockerfile).
 
 Outermost first, every HTTP request passes through: AccessLog (resolves the route
-template once, then writes one sanitized access line), ContainUnhandled (an exception is logged once, never re-raised to
-uvicorn), SecurityHeaders, then Starlette with its routes and error handlers.
+template once, then writes one sanitized access line), SecurityHeaders (also on the fallback
+500), ContainUnhandled (an exception is logged once, never re-raised to uvicorn), then
+Starlette with its routes and error handlers.
 """
 
 from __future__ import annotations
@@ -191,6 +192,7 @@ _application = Starlette(
 )
 _application.router.redirect_slashes = False
 
+# SecurityHeaders sits outside ContainUnhandled so its fallback 500 gets the headers too (audit 26).
 app: ASGIApp = AccessLog(
-    ContainUnhandled(SecurityHeaders(_application)), routes=_application.router.routes
+    SecurityHeaders(ContainUnhandled(_application)), routes=_application.router.routes
 )

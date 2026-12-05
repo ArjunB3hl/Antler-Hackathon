@@ -17,9 +17,18 @@ async with conn.transaction():
 - **Duplicates are prevented per generated event id, not per business transition.** Every call creates a new event with a new id, and that event gets exactly one delivery row per subscribed webhook. Producers call `record_event` once, on the winning state transition (for example inside the transaction whose conditional `UPDATE … WHERE status = 'pending'` succeeded). A producer that called it twice would emit two events.
 - **Ticket codes are never sent.** Every key named `code`, at any depth and inside lists, is removed from a deep copy of `data` before the body is serialized and stored. The caller's dict, and so its HTTP response, is not changed.
 - Programming errors raise before any SQL runs: an unknown type or non-dict `data` raises `ValueError`, and a connection not inside an open transaction raises `RuntimeError`, so an event can never be silently detached from its change. Values that are not JSON (`datetime`, `NaN`) raise `TypeError`/`ValueError`.
-- It does no network I/O, no commit and no explicit locks, logs nothing and fetches no rows. Its foreign-key inserts take only `FOR KEY SHARE` on `organizations` and `webhooks`, which is compatible with producers' `FOR NO KEY UPDATE` locks.
+- It does no network I/O, no commit and no explicit locks, and logs nothing. Its foreign-key inserts take only `FOR KEY SHARE` on `organizations` and `webhooks`, which is compatible with producers' `FOR NO KEY UPDATE` locks.
 
-### Routes (owner only)
+### Addendum A: ticketed event and recipients
+
+- Producers pass `ticketing_event_id=<events.id>` (keyword-only, optional): the Gatehouse event the order, ticket or waitlist entry belongs to, not the notification id. It is stored on `webhook_events.ticketing_event_id`.
+- Recipients are chosen once, in the producing transaction, and stored as `webhook_deliveries` rows, so a retry never reaches a webhook that was not chosen when the event fired, and nothing is backfilled:
+  - **owner-created** webhooks subscribed to the type: always (as before);
+  - a **lead-created** webhook: only if its creator leads the ticketed event at that moment, meaning the creator is in `app.teams.lead_user_ids(conn, events.team_id)` (a lead of the event's team or an ancestor) or is an org owner now. An event with no team, an event of another org, or `ticketing_event_id=None` reaches no lead-created webhook (fail closed).
+- Cost: with no ticketed event, one statement after the event insert (owner fan-out). With one, the owner fan-out and a probe for subscribed lead-created webhooks share a single statement; the event's team, its leads and current owners are read only when that probe finds a creator.
+- `webhooks.created_by` and `webhooks.created_as` (`owner` | `lead`, migration `0017_webhook_creator.sql`) record who created a webhook and in which capacity, fixed at creation. Rows from before 0017 are owner-created with `created_by` NULL.
+
+### Routes (owner; team leads for their own webhooks)
 
 | Route | Result |
 | --- | --- |
@@ -31,6 +40,7 @@ async with conn.transaction():
 - Webhook object: `{"id", "org_id", "url", "events", "created_at"}`. `events` must be a non-empty list of the five types. An unknown value gives 400, and duplicates are collapsed (first occurrence order kept).
 - Attempt object: `{"id", "event_id", "event_type", "attempt", "status_code", "created_at"}`. `status_code` is `null` when there was no response (timeout, refused connection, blocked or unresolvable address).
 - Order: 401 → 404 (unknown or malformed org, non-member, unknown, deleted or other-org webhook) → 403 (staff) → 400 (body, URL policy). A staff member asking for an unknown webhook gets 404, and a staff member's POST gets 403 before the body is read.
+- Addendum A (`app.teams.load_scope`, `scope.is_lead`): an org owner manages every webhook, as before. A staff member who leads a team creates lead-created webhooks and lists and deletes only those they created; any other webhook (an owner's, another lead's) is 404 to them, the same body as unknown. Other staff, including a lead who has left their last lead role, get 403. The deliveries history stays owner-only: a lead gets 403 on their own webhook and 404 on anyone else's. Create checks the capacity before the body and again, under the membership lock, in the inserting transaction, and records the capacity held then. The list filter is applied in SQL in the same snapshot as the membership and scope check, on every page.
 - The secret is `secrets.token_urlsafe(32)` (256 bits). It is stored in `webhooks.secret` because it keys the HMAC and must be recoverable. It never appears in a list, a log line or an error.
 - Lists use the shared `app.pagination` (`read_page`/`finish_page`) with scopes `org-webhooks:{org_id}` and `webhook-deliveries:{webhook_id}`.
 - Delete soft-deletes (`deleted_at`) because attempts and deliveries reference the row. In one transaction (membership locked `FOR SHARE`) it also closes the webhook's pending deliveries as `failed` and clears their leases, so a send already in flight cannot record its outcome.

@@ -1,0 +1,214 @@
+"""One real end-to-end check per webhook producer, through the public routes (Addendum A era).
+
+For each producer, the owner's webhook and a team lead's webhook (both subscribed to all five
+types) receive the event fired on an event the lead leads. Every delivery is checked for the
+event type, a valid signature with that webhook's secret, and no `code` key anywhere in the
+body. The stored `webhook_events.ticketing_event_id` must equal the Gatehouse event's id. A
+webhook of another org subscribed to everything receives nothing (org scoping).
+
+Needs the integrated build (orders, refunds-waitlist, door, teams) and a stack started with
+WEBHOOK_ALLOWED_HOSTS=host.docker.internal WEBHOOK_RETRY_BASE_SECONDS=0.5; set APP_BASE_URL
+and GATEHOUSE_COMPOSE.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+import json
+import uuid
+from dataclasses import dataclass
+
+import pytest
+
+from tests.http_harness import Request
+from tests.test_webhooks_teams import add_to_team, create_team
+from tests.webhooks_support import (  # noqa: F401  (require_own_stack is an autouse fixture)
+    ALLOWED_HOST, Hook, Receiver, User, add_member, checked_id, compose_prefix, create_org,
+    create_webhook, psql, register, require_allow_listed_receiver, require_own_stack,
+)
+
+WAIT = 60.0
+QUIET = 3.0
+ALL_TYPES = ["order.paid", "order.refunded", "ticket.checked_in", "waitlist.promoted", "event.cancelled"]
+GOOD_CARD = "4242424242424242"
+
+
+@dataclass
+class Setup:
+    api: object
+    receiver: Receiver
+    org: str
+    owner: User
+    lead: User
+    event_id: str
+    hooks: dict[str, Hook]  # "owner", "lead", "other" -> hook (path /p/<key>)
+
+    def send(self, method: str, path: str, body=None, user: User | None = None, key: bool = False):
+        headers = dict(user.auth) if user else {}
+        if key:
+            headers["Idempotency-Key"] = uuid.uuid4().hex
+        return self.api.send(Request(method, path, body, headers))
+
+    def ticket_type(self, price: int, quantity: int) -> str:
+        reply = self.send("POST", f"/api/orgs/{self.org}/events/{self.event_id}/ticket-types",
+                          {"name": f"TT {uuid.uuid4().hex[:6]}", "price_cents": price, "quantity": quantity},
+                          self.owner)
+        assert reply.status == 201
+        return reply.json()["ticket_type"]["id"]
+
+    def publish(self) -> None:
+        assert self.send("POST", f"/api/orgs/{self.org}/events/{self.event_id}/publish", user=self.owner).status == 200
+
+    def buy(self, buyer: User, tt: str) -> dict:
+        reply = self.send("POST", f"/api/events/{self.event_id}/orders",
+                          {"items": [{"ticket_type_id": tt, "quantity": 1}]}, buyer, key=True)
+        assert reply.status == 201
+        data = reply.json()
+        if data["order"]["status"] != "paid":
+            reply = self.send("POST", f"/api/orders/{data['order']['id']}/pay", {"card_number": GOOD_CARD}, buyer)
+            assert reply.status == 200
+            data = reply.json()
+        assert data["order"]["status"] == "paid"
+        return data
+
+
+@pytest.fixture
+def setup(local_api) -> Setup:
+    compose_prefix()
+    require_allow_listed_receiver(local_api)
+    api = local_api
+    receiver = Receiver("127.0.0.1")
+    owner = register(api)
+    org = create_org(api, owner)
+    lead = register(api)
+    add_member(org, lead.id, "staff")
+    team = create_team(api, owner, org, "Leads team")
+    add_to_team(api, owner, org, team, lead, "lead")
+    body = {"title": "Producer Night", "description": "", "timezone": "UTC",
+            "starts_at_local": "2030-06-01T19:00", "ends_at_local": "2030-06-01T23:00", "team_id": team}
+    reply = api.send(Request("POST", f"/api/orgs/{org}/events", body, owner.auth))
+    assert reply.status == 201
+    event_id = reply.json()["event"]["id"]
+    other_owner = register(api)
+    other_org = create_org(api, other_owner)
+    url = f"http://{ALLOWED_HOST}:{receiver.port}/p/"
+    hooks = {
+        "owner": create_webhook(api, owner, org, url + "owner", ALL_TYPES),
+        "lead": create_webhook(api, lead, org, url + "lead", ALL_TYPES),
+        "other": create_webhook(api, other_owner, other_org, url + "other", ALL_TYPES),
+    }
+    yield Setup(api, receiver, org, owner, lead, event_id, hooks)
+    receiver.close()
+
+
+def _has_code_key(value) -> bool:
+    if isinstance(value, dict):
+        return "code" in value or any(_has_code_key(v) for v in value.values())
+    if isinstance(value, list):
+        return any(_has_code_key(v) for v in value)
+    return False
+
+
+def _signed(secret: str, req) -> bool:
+    ts = req.headers["X-Gatehouse-Timestamp"]
+    expected = "sha256=" + hmac.new(secret.encode(), ts.encode() + b"." + req.body, hashlib.sha256).hexdigest()
+    return ts.isdigit() and hmac.compare_digest(req.headers["X-Gatehouse-Signature"], expected)
+
+
+def expect(s: Setup, event_type: str, count: int = 1) -> list[dict]:
+    """Both of the org's webhooks receive `count` events of this type, correctly signed and
+    code-free, stored with this event's id; the other org's webhook receives nothing."""
+    bodies = {}
+    for key in ("owner", "lead"):
+        path = f"/p/{key}"
+        deadline_hits = s.receiver.wait_for(path, 1, WAIT)
+        assert deadline_hits, f"{key} webhook received nothing"
+        got = []
+        for _ in range(int(WAIT * 20)):
+            got = [r for r in s.receiver.for_path(path) if json.loads(r.body)["type"] == event_type]
+            if len(got) >= count:
+                break
+            s.receiver.wait_for(path, len(s.receiver.for_path(path)) + 1, 0.05)
+        assert len({json.loads(r.body)["id"] for r in got}) == count, f"{key}: {event_type}"
+        for req in got:
+            assert _signed(s.hooks[key].secret, req)
+            body = json.loads(req.body)
+            assert set(body) == {"id", "type", "created_at", "data"}
+            assert not _has_code_key(body["data"])
+        bodies[key] = sorted((json.loads(r.body) for r in got), key=lambda b: b["id"])
+    assert [b["id"] for b in bodies["owner"]] == [b["id"] for b in bodies["lead"]]  # same events
+    stored = psql(
+        "SELECT DISTINCT coalesce(ticketing_event_id, '<null>') FROM webhook_events "
+        f"WHERE org_id = '{checked_id(s.org)}' AND type = '{event_type}'"
+    ).split()
+    assert stored == [s.event_id], f"{event_type}: ticketing_event_id not passed by the producer"
+    s.receiver.wait_for("/p/other", 1, QUIET)
+    assert s.receiver.for_path("/p/other") == []
+    return bodies["owner"]
+
+
+def test_order_paid_by_payment(setup):
+    s = setup
+    tt = s.ticket_type(1500, 10)
+    s.publish()
+    card = s.buy(register(s.api), tt)
+    bodies = expect(s, "order.paid")
+    assert bodies[0]["data"]["order"]["id"] == card["order"]["id"]
+
+
+def test_zero_total_order_fires_no_order_paid_as_built(setup):
+    """As built (app/routes/orders.py, the open `if free:` placeholder after order_with_tickets):
+    an order created `paid` at a zero total fires nothing. A card order afterwards is the
+    sentinel: once its event has arrived, the free order's would have too."""
+    s = setup
+    free_tt, card_tt = s.ticket_type(0, 10), s.ticket_type(1500, 10)
+    s.publish()
+    buyer = register(s.api)
+    free = s.buy(buyer, free_tt)
+    card = s.buy(buyer, card_tt)
+    bodies = expect(s, "order.paid")  # exactly one: the card order's
+    assert [b["data"]["order"]["id"] for b in bodies] == [card["order"]["id"]]
+    assert free["order"]["status"] == "paid"
+
+
+def test_order_refunded_and_waitlist_promoted_by_a_refund(setup):
+    s = setup
+    tt = s.ticket_type(1500, 1)
+    s.publish()
+    first, second = register(s.api), register(s.api)
+    data = s.buy(first, tt)
+    reply = s.send("POST", f"/api/events/{s.event_id}/ticket-types/{tt}/waitlist", user=second)
+    assert reply.status == 201
+    reply = s.send("POST", f"/api/orgs/{s.org}/orders/{data['order']['id']}/refunds",
+                   {"ticket_ids": [t["id"] for t in data["tickets"]]}, s.owner, key=True)
+    assert reply.status == 201
+    refunded = expect(s, "order.refunded")
+    assert refunded[0]["data"]["order"]["id"] == data["order"]["id"]
+    expect(s, "waitlist.promoted")
+
+
+def test_ticket_checked_in(setup):
+    s = setup
+    tt = s.ticket_type(0, 5)
+    s.publish()
+    data = s.buy(register(s.api), tt)
+    code = data["tickets"][0]["code"]
+    reply = s.send("POST", f"/api/orgs/{s.org}/events/{s.event_id}/check-in", {"code": code}, s.owner)
+    assert reply.status == 200
+    bodies = expect(s, "ticket.checked_in")
+    code_sent = code in json.dumps(bodies)
+    assert not code_sent, "the ticket code reached a receiver"
+
+
+def test_event_cancelled_with_its_refunds(setup):
+    s = setup
+    tt = s.ticket_type(1500, 5)
+    s.publish()
+    data = s.buy(register(s.api), tt)
+    reply = s.send("POST", f"/api/orgs/{s.org}/events/{s.event_id}/cancel", user=s.owner)
+    assert reply.status == 200
+    refunded = expect(s, "order.refunded")
+    assert refunded[0]["data"]["order"]["id"] == data["order"]["id"]
+    cancelled = expect(s, "event.cancelled")
+    assert cancelled[0]["data"]["event"]["id"] == s.event_id

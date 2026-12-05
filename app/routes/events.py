@@ -255,7 +255,7 @@ async def create_event(request: Request) -> JSONResponse:
             if body.team_id is not None:
                 # Addendum A: a team of this org (else 404); staff in teams may only pick a
                 # team whose events they would cover (else 403); staff in no team, any team.
-                await require_team_in_org(conn, body.team_id, org_id)
+                await require_team_in_org(conn, body.team_id, org_id, lock=True)
                 scope = await load_scope(conn, org_id, user["id"], role)
                 if not scope.covers(body.team_id):
                     raise forbidden()
@@ -496,7 +496,8 @@ async def patch_event(request: Request) -> JSONResponse:
                 # or a lead of BOTH the current and the new team (nobody but the owner leads
                 # "no team", so a lead cannot move an event to or from no team); else 403.
                 if new_team is not None:
-                    await require_team_in_org(conn, new_team, org_id)
+                    # Lock order: membership -> event -> team row (FOR KEY SHARE).
+                    await require_team_in_org(conn, new_team, org_id, lock=True)
                 if not (scope.leads(current_team) and scope.leads(new_team)):
                     raise forbidden()
             merged = {

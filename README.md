@@ -1,6 +1,24 @@
 # Gatehouse
 
-Gatehouse is the backend API for a multi-tenant event ticketing platform. Organizations publish events, attendees reserve and buy tickets, and staff check them in. The organizer’s [build spec](event/spec.md) is the source of truth. This checkout holds the official brief, the agent configuration, and the service: a Compose stack (Postgres plus the API) that implements the base spec, Addendum A (teams) and Addendum B (promo codes, transfers, seats, fees). See [Integration status](#integration-status) for what is built and what remains open.
+Gatehouse is the backend API for a multi-tenant event ticketing platform: organizations publish events, attendees reserve and buy tickets (with promo codes, fees, tax and reserved seats), and staff check them in. It is a Docker Compose stack (Postgres, a one-shot migrator and the API) built from the organizer's [build spec](event/spec.md), [Addendum A: Teams](event/addendum-a-teams.md) and [Addendum B: Promo codes, transfers, seats and fees](event/addendum-b-promo-transfers-seats-fees.md).
+
+**Run it** from the repo root (no `.env`, no override, no manual setup):
+
+```sh
+docker compose up
+```
+
+Health: `curl http://localhost:8080/api/health` answers `200 {"status":"ok"}`.
+
+**Test it** (Python 3.11 or newer; one install command, then the suite against the running stack):
+
+```sh
+python3 -m venv .venv
+.venv/bin/python -m pip install -r requirements-test.txt
+APP_BASE_URL=http://127.0.0.1:8080 .venv/bin/python -m pytest -q tests/
+```
+
+Links: [build spec](event/spec.md) · [Addendum A](event/addendum-a-teams.md) · [Addendum B](event/addendum-b-promo-transfers-seats-fees.md) · [DECISIONS.md](DECISIONS.md) · [Integration status](#integration-status) · [Run the tests](#run-the-tests) · [Known limitations](#known-limitations-and-submission)
 
 [My chat logs](docs/build-chat.md)
 
@@ -57,7 +75,7 @@ Running the full suite against a stack: `APP_BASE_URL` is required, because the 
 ```sh
 export GATEHOUSE_COMPOSE="docker compose -p <project> -f docker-compose.yml -f <override>"
 export GATEHOUSE_PSQL="$GATEHOUSE_COMPOSE exec -T db psql -U gatehouse -d gatehouse"
-.venv/bin/python -m pip install -r requirements-test.txt -r requirements.txt   # the *_unit.py files that import the app need it
+.venv/bin/python -m pip install -r requirements-test.txt   # includes requirements.txt (the *_unit.py files import the app)
 APP_BASE_URL=http://127.0.0.1:<port> .venv/bin/python -m pytest -q tests/
 ```
 
@@ -79,6 +97,8 @@ APP_BASE_URL=http://127.0.0.1:<port> .venv/bin/python -m pytest -q tests/
 | Ledger | 153.503 |
 | Order creation | 334.315 |
 
+**Start here in T3 Code (build kickoff, historical).** Open this repository, choose Claude Fable 5.2 at high effort, and paste the [Fable kickoff prompt](HARNESS.md#fable-kickoff-prompt). The first handoff is a running API with a persistent user that survives a Compose restart.
+
 ## Runtime contract
 
 From a fresh clone, `docker compose up` must bring up all dependencies and serve `GET http://localhost:8080/api/health` with HTTP 200 and `{"status":"ok"}` within 60 seconds. Keep data through `docker compose restart` and support a clean reset with `docker compose down -v` followed by `up`. Set the specified Compose defaults for `ORDER_HOLD_SECONDS` (600), `WEBHOOK_RETRY_BASE_SECONDS` (2) and `WEBHOOK_ALLOWED_HOSTS` (empty).
@@ -87,13 +107,13 @@ From a fresh clone, `docker compose up` must bring up all dependencies and serve
 
 ### As built (slice 1)
 
-**Services.** `docker compose up` starts two containers. `db` is Postgres 17; it sits only on an internal Compose network and publishes no port. `api` is a Starlette app served by uvicorn with 4 worker processes; it is the only published service (`localhost:8080`). The API container runs read-only, as a non-root user, with all Linux capabilities dropped.
+**Services.** `docker compose up` starts three containers. `db` is Postgres 17; it sits only on an internal Compose network and publishes no port. `migrate` (same image, runs once and exits 0) applies migrations and sets up the API's database role (see hardening A3). `api` is a Starlette app served by uvicorn with 4 worker processes; it is the only published service (`localhost:8080`). The API container runs read-only, as a non-root user, with all Linux capabilities dropped.
 
 **State.** Postgres is the single owner of durable state. The API workers are stateless: each holds only a psycopg 3 async connection pool, so any worker can serve any request and a restart loses nothing. Data lives in the `pgdata` volume and survives `docker compose restart`; `docker compose down -v` erases it.
 
-**Database secret.** No credential is stored in the repo. On first boot the `db` entrypoint writes 32 random bytes (hex) into the `dbsecret` volume, readable only by root and the postgres group. Postgres reads it through `POSTGRES_PASSWORD_FILE`; the API mounts the volume read-only and reads it through `DATABASE_PASSWORD_FILE`. `down -v` removes the secret together with the data.
+**Database secret.** No credential is stored in the repo. On first boot the `db` entrypoint writes 32 random bytes (hex) into the `dbsecret` volume, readable only by root and the postgres group. Postgres reads it through `POSTGRES_PASSWORD_FILE`; only `db` and the one-shot `migrate` mount that volume. Since A3 the API logs in as its own role, `gatehouse_app`, whose password the migrator generates once into the `appsecret` volume; the API mounts only that volume, read-only. `down -v` removes both secrets together with the data.
 
-**Boot.** The API container waits for the database health check, then `python -m app.migrate` applies any pending SQL file in `app/migrations/` (each in its own transaction, under an advisory lock) before uvicorn opens port 8080. If a migration fails, the server never starts. Migrations are `.sql` files or, when SQL cannot express the change, `.py` files exposing `migrate(conn)`. `0002_casefold_email_keys.py` recomputes every email key with the case fold; if two existing accounts would then share a key, it changes nothing, prints only the count and the user ids, and exits non-zero, so the API does not start. To resolve it, an operator looks up those ids (`docker compose exec db psql -U gatehouse -d gatehouse -c "SELECT id, email, created_at FROM users WHERE id IN (...)"`), decides which account keeps the address, deletes the other accounts or changes their `email` and `email_normalized` to an address of their own, and runs `docker compose up -d` again. `GET /api/health` returns 200 only when the database answers `SELECT 1`, otherwise 503.
+**Boot.** The `migrate` container waits for the database health check, then `python -m app.migrate` applies any pending SQL file in `app/migrations/` (each in its own transaction, under an advisory lock) and re-asserts the API's role and grants; the `api` container starts only after `migrate` exits 0 (`service_completed_successfully`). If a migration fails, the server never starts. Migrations are `.sql` files or, when SQL cannot express the change, `.py` files exposing `migrate(conn)`. `0002_casefold_email_keys.py` recomputes every email key with the case fold; if two existing accounts would then share a key, it changes nothing, prints only the count and the user ids, and exits non-zero, so the API does not start. To resolve it, an operator looks up those ids (`docker compose exec db psql -U gatehouse -d gatehouse -c "SELECT id, email, created_at FROM users WHERE id IN (...)"`), decides which account keeps the address, deletes the other accounts or changes their `email` and `email_normalized` to an address of their own, and runs `docker compose up -d` again (the refusal is in `docker compose logs migrate`). `GET /api/health` returns 200 only when the database answers `SELECT 1`, otherwise 503.
 
 **Request flow.** `app/routes/` holds one function per route. Every handler runs the same checks, written top to bottom in its body, in the spec's precedence order: authenticate (401) → load the resource (404) → check permission (403) → parse and validate the body (400) → detect state conflicts (409). Bodies are read by an explicit `read_json_object(request, Model)` call (`app/http.py`): at most 1 MiB (otherwise 413), strict UTF-8 JSON, a top-level object, then a strict Pydantic model that forbids unknown fields and wrong types. Every failure is rendered by `app/errors.py` as `{"error": {"code", "message"}}`; validation messages name fields but never echo submitted values. Unknown paths, wrong methods and trailing-slash variants are 404 `not_found`, never redirects.
 
@@ -203,7 +223,7 @@ python3 -m venv .venv
 .venv/bin/python -m pytest -q tests/test_harness.py
 ```
 
-These tests exercise the HTTP helper against a disposable responder.
+`requirements-test.txt` includes `requirements.txt`, so this one install command is enough for every test file (the `*_unit.py` files import the app). `tests/test_harness.py` exercises the HTTP helper against a disposable responder.
 
 The product tests run against a running Compose stack and need `APP_BASE_URL` (no default; the newer files refuse to run without it). They create users with fresh random emails, so they can be rerun without resetting the database. Set `APP_BASE_URL` to the stack's loopback address:
 
@@ -212,7 +232,7 @@ docker compose up -d --build
 APP_BASE_URL=http://127.0.0.1:8080 .venv/bin/python -m pytest -q tests/
 ```
 
-`tests/test_identity_unit.py`, `tests/test_logging_unit.py`, `tests/test_route_labels_unit.py` and `tests/test_identity_events_pagination_unit.py` need no running stack (the last two need the app requirements, `pip install -r requirements.txt`, and are skipped without them); the other product tests do.
+The `tests/*_unit.py` files need no running stack (they import the app, whose requirements the one install command brings); the other product tests do.
 
 `tests/test_events.py` covers orgs, events, ticket types, publishing and the public read. Two of its tests, named `test_db_assisted_*`, write directly to Postgres through `docker compose exec db psql` to reach states that are slow or awkward to create through the API (a staff membership, a cancelled event). They use the compose command in `GATEHOUSE_COMPOSE` (for example `GATEHOUSE_COMPOSE="docker compose -p myproject -f docker-compose.yml -f my.override.yml"`); there is no default: when it is unset they are skipped with a reason naming the variable, so they never touch a stack other than the one under test (helper: `tests/db_assist.py`). `tests/test_orders.py` and `tests/test_events.py` skip as a whole unless `APP_BASE_URL` is set explicitly, so a forgotten variable never sends them to port 8080. `tests/test_orders.py` covers creating and reading orders (races, replay, all-or-nothing, validation, precedence, sales windows); its `test_db_assisted_*` tests read order, ticket, ledger and counter rows, backdate `expires_at` to reach expiry without waiting 10 minutes, insert overdue orders in bulk and add staff memberships. `tests/test_orders_lifecycle.py` covers order cancel, the expiry sweep and the order and ticket lists; `tests/test_orders_ledger.py` covers the ledger and the `order.paid` event; `tests/test_orders_pay.py` covers pay, free orders and the lock-strength races (shared helpers in `tests/orders_assist.py`); its database-assisted tests read ledger and ticket rows, add staff memberships, backdate `expires_at`, read `pg_stat_database.deadlocks`, simulate the event-cancel cascade, and count card-number occurrences in `docker compose logs` (the log text never leaves `tests/db_assist.py`; only a count does, and a failure message carries only that count). `tests/test_timeutil_unit.py` needs no running stack.
 
@@ -242,9 +262,16 @@ The initial brief is recorded in [event/spec.md](event/spec.md). Add dated links
 
 Known limits: webhook delivery is at least once (receivers may see the same event id twice); there is no retention sweep for webhook history; open product questions are listed in [DECISIONS.md](DECISIONS.md) as "open — awaiting Arjun". No clean-clone boot check of the submission instructions has been recorded yet. A request whose HTTP framing is malformed (for example a non-numeric `Content-Length`) is rejected by uvicorn itself with a plain-text 400, not the JSON error envelope. An oversized JSON body gets its 413 after the server has read and discarded the rest of it, up to 16 MiB and 5 seconds; a client that writes a larger body, or writes it more slowly, before reading the reply may see the connection close instead of the 413. While Postgres is unreachable, a request that needs the database waits about 30 seconds for a pooled connection and then fails with the fixed 500 (health answers 503 at once). Migration configuration errors report only `category=configuration`, not which variable is wrong.
 
-**Open hardening items** (from the earlier security review, tracked, not yet fixed):
+**Hardening items** (from the earlier security review): A3 is fixed in the commit that introduced the `migrate` service (see the integration log for its SHA); A4 is tracked.
 
-- `A3 (P2)` — the API workers connect with the PostgreSQL bootstrap (superuser) credential from the `dbsecret` volume; planned: a least-privilege application role, with schema ownership and migrations kept on a separate role.
+- `A3 (P2), fixed` — the API no longer holds the PostgreSQL bootstrap credential. Design: the bootstrap owner (`gatehouse`, a superuser created by the postgres image) owns the schema and runs migrations in the one-shot `migrate` service, the only container besides `db` that mounts `dbsecret`. After the migrations, on every boot, the migrator creates or re-asserts the runtime role `gatehouse_app` (`app/runtime_role.py`): LOGIN, NOSUPERUSER, NOCREATEDB, NOCREATEROLE, NOREPLICATION, NOBYPASSRLS, member of no role, owner of nothing; CONNECT, USAGE on schema `public`, SELECT/INSERT/UPDATE/DELETE on every table except `schema_migrations`, USAGE/SELECT on sequences, the same through `ALTER DEFAULT PRIVILEGES` for later migrations, and CREATE on the schema and TEMPORARY on the database revoked from PUBLIC. Its password is generated once into the `appsecret` volume (mode 0400, uid 10001) and re-asserted unchanged on every boot, so `docker compose restart` never breaks a running API; the statement that sets it carries only a SCRAM-SHA-256 verifier computed client-side (`PGconn.encrypt_password`), never the plaintext. The `api` container has no `dbsecret` mount, no owner user or password in its environment, and no `group_add`. Existing volumes upgrade on the next `up` with no manual step. `tests/test_identity_events_runtime_role.py` asserts the role's login, attributes, ownership and refused DDL.
 - `A4 (P3)` — the API port is published on all host interfaces (`8080:8080`); a loopback-only binding is under consideration and must not break the contract that the suite reaches `http://localhost:8080`.
+
+Measured results (writer, December 5, 2026, host load 23 to 27):
+- Upgrade in place of an existing dev volume (4,935 users, 3,941 orgs, 4,546 events, 456 orders, 8 tickets): every count identical after the rebuild, a token issued before the upgrade still valid, API healthy 7 s after `up`.
+- Fresh project: first `200` 13.5 s after `up` with the images present (47 s including building the project's image from cached layers); the `migrate` one-shot itself ran 1.9 s on an empty database (all migrations plus the role). `docker compose restart`: `200` after 7.4 s, a token from before the restart still valid, `migrate` exited 0 again.
+- The API's 20 pooled connections all log in as `gatehouse_app`; as that role CREATE TABLE, ALTER TABLE, DROP TABLE, CREATE TEMP TABLE and TRUNCATE are refused, SELECT and INSERT work.
+
+First boot on a new machine: `docker compose up` must pull two base images (`postgres:17-alpine`, `python:3.13-slim`) and about 6 MB of Python wheels, so the first boot time depends on the host's network (the clean-clone check measured a 178 s cold image build, 171.7 s of it downloading wheels; nothing is compiled). With the images present, the clean-clone check saw health answer about 23 s after `up` under heavy host load.
 
 The entrant must email the public GitHub repository link to `pierresarrailh@gmail.com` before **7:00 p.m. ET on December 5, 2026**, with their name in the subject. Verify the final push is within the window and that an unauthenticated reviewer can open the repo.

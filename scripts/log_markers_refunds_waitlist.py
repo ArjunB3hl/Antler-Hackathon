@@ -11,8 +11,8 @@ Both variables are required (no defaults); the compose project must publish api:
 APP_BASE_URL's port, and the project name `gatehouse` is refused. Nothing is restarted,
 stopped or reset: it only creates fresh users, an org and events.
 
-Sources read: the `api` container log (which also holds the migrator's output: the image runs
-`python -m app.migrate` before the server) and the `db` container log. Markers are fresh random
+Sources read: the `api` container log together with the one-shot `migrate` service's log (where
+the migrator runs since hardening A3) and the `db` container log. Markers are fresh random
 strings placed in ticket ids, Idempotency-Key values, unknown body fields, path parameters
 and ignored bodies; the real ticket codes of every voided ticket and every fixture user's
 bearer token are counted as markers too. One line per case is printed with statuses and
@@ -259,7 +259,7 @@ def main() -> int:
     waitlist(c)
     cancel(c)
     time.sleep(1.0)  # let every worker flush
-    api, db = c.logs("api"), c.logs("db")
+    api, db = c.logs("api") + c.logs("migrate"), c.logs("db")
 
     for label, statuses, expected, markers in c.cases:
         a, d = count(api, markers), count(db, markers)

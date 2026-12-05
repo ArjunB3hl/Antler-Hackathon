@@ -99,6 +99,35 @@ statement count except `record_event`, which runs once per refunded order.
 - Tests: `tests/test_refunds_waitlist_teams.py` (tree R > C plus S; E in C; one unassigned
   event).
 
+## Addendum B (promo codes, fees and tax, seats, transfers) in this area
+
+- **Refund amount:** per ticket `refunded_cents = price_paid_cents + tax_cents` (the checkout
+  snapshot; fees are kept), written in the same UPDATE that voids it (`app.refunds.REFUND_OWED`,
+  the one place). The refund's `amount_cents` and its ledger entry are the sum of those; the
+  entry's `fee_cents` is 0 and its `tax_cents` the voided tickets' `tax_cents` (R1.1). A refund
+  of 0 (price paid 0, tax 0, fee kept) still writes its 0-amount entry, as before. A refund never
+  touches a promo redemption. A transferred ticket is refunded exactly like any other: the
+  refund is on the buyer's order and the ticket becomes `void` for its current holder.
+- **Seats on refund:** after `sold - n`, the exact seats of the voided tickets (`tickets.seat_id`)
+  are freed (`app.seats.free_seats`), then `on_inventory_released(conn, tt, n, seat_ids=[...])`.
+- **Event cancel:** pending orders → `cancelled` first, their promo redemptions released through
+  orders' `release_promo_redemptions` (before any ticket-type lock, R1.2); then every ticket voided
+  now gets `refunded_cents = price_paid_cents + fee_cents + tax_cents`; a ticket refunded earlier
+  is not touched (built default, the question is with Arjun; the one place is
+  `app.event_cancel.CANCEL_OWED_*`, and the alternative is one word). One refund entry per order
+  owed > 0, with its fee and tax parts. Every seat of the event becomes `available`, counters
+  `sold = held = 0`, waitlist cleared, nobody promoted.
+- **Promotion (`app.waitlist.on_inventory_released`):** priced fresh with `app.pricing.quote_unit`
+  (current price, fee and tax rate, never a promo); the order stores subtotal/fees/tax/total and
+  the line's unit columns. Branches on `quote.total_cents == 0` (R1.4): zero total → `paid` at
+  once with its ticket (seated: seat sold, ticket carries the seat); otherwise `pending`, holding
+  the unit and, for a seated type, THAT seat. Seated: each freed seat still available goes, in
+  seat-map order, to the next waiter; a freed seat nobody waits for stays `available`.
+- **Invariant:** `sum(tickets.refunded_cents over void tickets) = sum(refund ledger entries)`;
+  every test in `tests/test_refunds_waitlist_addendum_b.py` asserts it
+  (`assert_refunds_match_ledger`), plus once over every org this area's tests made, legacy
+  backfilled data included.
+
 ## Not built / open
 
 - Order cancel and expiry don't promote until the orders area adds the hook call.

@@ -16,8 +16,12 @@ Import, one transaction (retried as a whole on a deadlock):
   event resolved by name -> the needed ticket-type rows FOR NO KEY UPDATE in ascending
   id -> every `remaining` checked (any short -> 409 sold_out, nothing written) ->
   `sold = sold + n` per type -> one complimentary ticket per valid row (order_id NULL,
-  price 0, no ledger entry, fresh code). Expired holds on the event are swept first in
-  their own transaction, as order creation does, so they never cause a false sold_out.
+  price 0, no ledger entry, fresh code).
+Before that transaction, the overdue holds on the ticket types the upload names are drained
+with the same pre-step order creation uses (app.routes.orders.expire_overdue_holds:
+blocking locks, batches until none is left), so an overdue hold, however many there are
+and even while another transaction holds one, never causes a false sold_out. Only the
+background sweep skips locked rows.
 """
 
 from __future__ import annotations
@@ -34,10 +38,10 @@ from app.csvio import MAX_IMPORT_BYTES, export_csv, parse_import
 from app.errors import ApiError
 from app.http import format_timestamp
 from app.identity import email_key
-from app.inventory import expire_due_orders
 from app.orders import TICKET_COLUMNS, ticket_json
 from app.orgs import ANY_ROLE, not_found, require_member
 from app.pagination import finish_page, read_page
+from app.routes.orders import expire_overdue_holds
 from app.txretry import with_deadlock_retry
 from app.uploads import drain_unread_body, read_upload
 from app.validation import has_control, is_well_formed_id
@@ -210,17 +214,31 @@ async def export_attendees(request: Request) -> Response:
 # --- import --------------------------------------------------------------------------
 
 
+async def _ticket_type_ids_by_name(conn, event_id: str) -> dict[str, list[str]]:
+    cur = await conn.execute(_TICKET_TYPE_NAMES, (event_id,))
+    ids_by_name: dict[str, list[str]] = {}
+    for type_id, name in await cur.fetchall():
+        ids_by_name.setdefault(name, []).append(type_id)
+    return ids_by_name
+
+
 async def import_attendees(request: Request) -> JSONResponse:
     user, org_id, event_id = await _member_and_event(request, drain=True)
     data = await read_upload(request, MAX_IMPORT_BYTES)
     parsed = parse_import(data)
     pool = request.app.state.pool
 
-    async def expire(conn) -> None:
-        async with conn.transaction():
-            await expire_due_orders(conn, event_id=event_id)
-
-    await with_deadlock_retry(pool, expire)
+    # The ticket types this upload would consume (unique name matches only), then their
+    # overdue holds drained exactly as create-order does, before the import transaction.
+    async with pool.connection() as conn:
+        ids_by_name = await _ticket_type_ids_by_name(conn, event_id)
+    needed_ids = sorted({
+        ids_by_name[row.ticket_type][0]
+        for row in parsed.rows
+        if len(ids_by_name.get(row.ticket_type, ())) == 1
+    })
+    if needed_ids:
+        await expire_overdue_holds(pool, event_id, needed_ids)
 
     async def work(conn) -> dict:
         async with conn.transaction():
@@ -232,10 +250,7 @@ async def import_attendees(request: Request) -> JSONResponse:
             if event[0] == "cancelled":
                 raise ApiError(409, "event_cancelled", "The event is cancelled")
 
-            cur = await conn.execute(_TICKET_TYPE_NAMES, (event_id,))
-            ids_by_name: dict[str, list[str]] = {}
-            for type_id, name in await cur.fetchall():
-                ids_by_name.setdefault(name, []).append(type_id)
+            ids_by_name = await _ticket_type_ids_by_name(conn, event_id)
 
             errors = list(parsed.errors)
             accepted: list[tuple[str, object]] = []  # (ticket_type_id, row)

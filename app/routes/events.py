@@ -447,7 +447,7 @@ async def public_seat_map(request: Request) -> JSONResponse:
             raise not_found()
     scope = f"seats:{tt_id}"
     page = read_page(request, scope)
-    await expire_overdue_holds(pool, [tt_id])
+    await expire_overdue_holds(pool, event_id, [tt_id])
     async with pool.connection() as conn:
         async with conn.transaction():
             await conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")

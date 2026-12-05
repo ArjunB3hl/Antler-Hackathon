@@ -20,9 +20,11 @@ where tag = HMAC-SHA256(key, everything before it)[:16]. Items come oldest first
 internal `seq` column, which never leaves the server except inside this signed cursor.
 
 The key is the `cursor_key` row of app_secrets (migration 0006), generated in the
-database. Each worker loads it at startup (`load_cursor_key`, one lifespan line); if
-that fails, the first request that needs it reads it once with a short blocking
-connection and caches it. If the database is unreachable then, the answer is 503.
+database. Each worker loads it at startup (`load_cursor_key`, one lifespan line). If that
+failed, a request that needs the key (to verify a cursor or issue the next one) starts ONE
+background reload through the async pool (single-flight per worker) and answers 503
+`unavailable` until it succeeds. No blocking I/O ever runs on the event loop, and first
+pages that need no cursor are served without the key.
 """
 
 from __future__ import annotations
@@ -174,19 +176,18 @@ async def load_cursor_key(pool: Any) -> bytes | None:
         return None
 
 
-def _load_key_blocking() -> bytes:
-    # Imported here: app.main imports this module, so a top-level import would be circular.
-    from app.config import load_settings
-    from app.db import conninfo_for
+_RELOAD_ATTR = "cursor_key_reload"
 
-    try:
-        with psycopg.connect(conninfo_for(load_settings().database)) as conn:
-            row = conn.execute(_SELECT_KEY).fetchone()
-        if row is None:
-            raise ValueError("cursor key missing")
-        return _as_key(row[0])
-    except Exception:
-        raise ApiError(503, "unavailable", "Database is not available") from None
+
+async def _reload_key(state: Any) -> None:
+    key = await load_cursor_key(state.pool)
+    if key is not None:
+        state.cursor_key = key
+
+
+def _unavailable() -> ApiError:
+    return ApiError(503, "unavailable", "Service is starting; retry shortly",
+                    headers={"Retry-After": "1"})
 
 
 def _key_for(request: Request) -> Callable[[], bytes]:
@@ -194,10 +195,14 @@ def _key_for(request: Request) -> Callable[[], bytes]:
 
     def source() -> bytes:
         key = getattr(state, "cursor_key", None)
-        if key is None:
-            key = _load_key_blocking()
-            state.cursor_key = key
-        return key
+        if key is not None:
+            return key
+        task = getattr(state, _RELOAD_ATTR, None)
+        if task is None or task.done():
+            # Single-flight: at most one reload per worker at a time. The task holds a
+            # pooled connection only for one indexed read.
+            setattr(state, _RELOAD_ATTR, asyncio.get_running_loop().create_task(_reload_key(state)))
+        raise _unavailable()
 
     return source
 

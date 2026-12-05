@@ -15,6 +15,7 @@ import secrets
 
 import anyio
 from argon2 import PasswordHasher
+from argon2.exceptions import Argon2Error, InvalidHashError
 
 HASH_CONCURRENCY = 2
 
@@ -28,6 +29,29 @@ def create_hash_limiter() -> anyio.CapacityLimiter:
 
 async def hash_password(password: str, limiter: anyio.CapacityLimiter) -> str:
     return await anyio.to_thread.run_sync(_hasher.hash, password, limiter=limiter)
+
+
+async def verify_password(
+    password_hash: str, password: str, limiter: anyio.CapacityLimiter
+) -> bool:
+    """One argon2 verification in a worker thread. Any failure mode is simply False."""
+
+    def check() -> bool:
+        try:
+            return _hasher.verify(password_hash, password)
+        except (Argon2Error, InvalidHashError, ValueError):
+            return False
+
+    return await anyio.to_thread.run_sync(check, limiter=limiter)
+
+
+async def create_dummy_hash(limiter: anyio.CapacityLimiter) -> str:
+    """A hash of a random secret nobody knows, made once per worker at startup.
+
+    Login verifies against it when no account matches, so an unknown email costs
+    the same single argon2 verification as a wrong password.
+    """
+    return await hash_password(secrets.token_urlsafe(32), limiter)
 
 
 def new_session_token() -> tuple[str, bytes]:

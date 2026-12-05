@@ -84,11 +84,12 @@ def test_check_in_marks_the_ticket_checked_in(local_api, door):
     reply = scan(local_api, door, ticket.code)
     assert reply.status == 200
     body = reply.json()
-    assert set(body) == {"ticket"}
-    t = body["ticket"]
-    assert set(t) == TICKET_KEYS
+    body_keys, t = set(body), body["ticket"]
+    keys, matches = set(t), same_code(t, ticket)  # t carries the code: keep it out of asserts
+    assert body_keys == {"ticket"}
+    assert keys == TICKET_KEYS
+    assert matches
     assert t["id"] == ticket.id
-    assert same_code(t, ticket)
     assert t["status"] == "checked_in"
     assert t["event_id"] == door.event_id
     assert isinstance(t["checked_in_at"], str) and t["checked_in_at"].endswith("Z")
@@ -96,7 +97,8 @@ def test_check_in_marks_the_ticket_checked_in(local_api, door):
 
 def test_second_check_in_is_already_checked_in(local_api, door):
     [ticket] = buy_free(local_api, door.owner, door.event_id, door.tt_id)
-    assert scan(local_api, door, ticket.code).status == 200
+    status = scan(local_api, door, ticket.code).status  # outside the assert: a failure never prints the code
+    assert status == 200
     assert_error(scan(local_api, door, ticket.code), 409, "already_checked_in")
 
 
@@ -128,7 +130,8 @@ def test_ticket_of_another_event_is_404_and_stays_valid(local_api, door):
     [ticket] = buy_free(local_api, door.owner, other_event["id"], other_tt["id"])
     assert_error(scan(local_api, door, ticket.code), 404, "not_found")
     other_door = Door(door.owner, door.org_id, other_event["id"], other_tt["id"])
-    assert scan(local_api, other_door, ticket.code).status == 200
+    status = scan(local_api, other_door, ticket.code).status  # outside the assert: a failure never prints the code
+    assert status == 200
 
 
 def test_db_assisted_void_ticket_is_ticket_void(local_api, door, db_sql):
@@ -141,7 +144,8 @@ def test_db_assisted_staff_can_check_in(local_api, door, make_staff):
     staff = register(local_api)
     make_staff(door.org_id, staff)
     [ticket] = buy_free(local_api, door.owner, door.event_id, door.tt_id)
-    assert scan(local_api, door, ticket.code, staff).status == 200
+    status = scan(local_api, door, ticket.code, staff).status  # outside the assert: a failure never prints the code
+    assert status == 200
 
 
 @pytest.mark.parametrize(
@@ -165,7 +169,8 @@ def test_non_member_and_other_org_owner_get_404(local_api, door):
     other = _door(local_api)
     assert_error(scan(local_api, door, ticket.code, other.owner), 404, "not_found")
     # The ticket was not touched by the refused scans.
-    assert scan(local_api, door, ticket.code).status == 200
+    status = scan(local_api, door, ticket.code).status  # outside the assert: a failure never prints the code
+    assert status == 200
 
 
 def test_precedence_non_member_with_bad_body_is_404(local_api, door):
@@ -226,8 +231,10 @@ def test_db_assisted_check_in_records_one_webhook_event_without_the_code(local_a
     import json as _json
 
     [ticket] = buy_free(local_api, door.owner, door.event_id, door.tt_id)
-    assert scan(local_api, door, ticket.code).status == 200
-    assert scan(local_api, door, ticket.code).status == 409  # a refused scan records nothing
+    status = scan(local_api, door, ticket.code).status  # outside the assert: a failure never prints the code
+    assert status == 200
+    status = scan(local_api, door, ticket.code).status  # outside the assert: a failure never prints the code
+    assert status == 409  # a refused scan records nothing
     org = checked_id(door.org_id)
     bodies = db_sql(
         f"SELECT body FROM webhook_events WHERE org_id = '{org}' AND type = 'ticket.checked_in'"
@@ -238,7 +245,8 @@ def test_db_assisted_check_in_records_one_webhook_event_without_the_code(local_a
     assert event["data"]["ticket"]["id"] == ticket.id
     assert event["data"]["ticket"]["status"] == "checked_in"
     assert "code" not in event["data"]["ticket"]
-    assert ticket.code not in bodies[0]
+    code_in_body = ticket.code in bodies[0]  # a boolean, so a failure never prints the code
+    assert not code_in_body
 
 
 def test_db_assisted_check_in_on_a_cancelled_event_follows_404_then_ticket_status(
@@ -246,7 +254,8 @@ def test_db_assisted_check_in_on_a_cancelled_event_follows_404_then_ticket_statu
 ):
     tickets = buy_free(local_api, door.owner, door.event_id, door.tt_id, 3)
     valid, void, checked = tickets
-    assert scan(local_api, door, checked.code).status == 200
+    status = scan(local_api, door, checked.code).status  # outside the assert: a failure never prints the code
+    assert status == 200
     eid = checked_id(door.event_id)
     db_sql(f"UPDATE events SET status = 'cancelled' WHERE id = '{eid}'")
     db_sql(f"UPDATE tickets SET status = 'void' WHERE id = '{checked_id(void.id)}'")

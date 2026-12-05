@@ -7,11 +7,12 @@ The image type is decided from the file's first bytes only (PNG signature or JPE
 SOI marker), never from the filename or the part's Content-Type, and the stored
 type is the one served. The filename is never stored or echoed.
 
-Upload order: authenticate (401), membership and event-in-org on a short-lived
-connection (404; owner and staff may both upload, so no 403), read and check the
-upload with no pooled connection held (400 / 413), then one transaction:
-membership re-checked FOR SHARE, event row locked FOR NO KEY UPDATE, cancelled ->
-409, upsert the cover and set events.has_cover. Concurrent uploads for one event
+Upload order: authenticate (401), membership, event-in-org and team coverage on a
+short-lived connection (app.door_access; 404, the body drained; owner and staff may both
+upload, so no 403), read and check the upload with no pooled connection held (400 / 413),
+then one transaction: membership re-checked FOR SHARE, event row locked FOR NO KEY UPDATE
+and coverage re-judged under it (404), cancelled -> 409, upsert the cover and set
+events.has_cover. Concurrent uploads for one event
 serialize on the event row; the last to commit is the cover.
 """
 
@@ -21,13 +22,13 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 
 from app.auth import authenticate
+from app.door_access import require_event_access
 from app.errors import ApiError
-from app.orgs import ANY_ROLE, not_found, require_member
+from app.orgs import not_found
 from app.uploads import drain_unread_body, read_upload
 from app.validation import is_well_formed_id
 
 MAX_COVER_BYTES = 5_242_880
-UPLOADERS = ANY_ROLE
 
 _PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 _JPEG_SOI = b"\xff\xd8\xff"
@@ -52,10 +53,6 @@ def sniff_image_type(data: bytes) -> str | None:
     return None
 
 
-_EVENT_IN_ORG = "SELECT 1 FROM events WHERE id = %s AND org_id = %s"
-_LOCK_EVENT_STATUS = (
-    "SELECT status FROM events WHERE id = %s AND org_id = %s FOR NO KEY UPDATE"
-)
 _UPSERT_COVER = """
 INSERT INTO event_covers (event_id, content_type, data, byte_size, updated_at)
 VALUES (%s, %s, %s, %s, clock_timestamp())
@@ -79,12 +76,7 @@ async def _check_access(request: Request, org_id: str, event_id: str) -> None:
     try:
         user = await authenticate(request)
         async with request.app.state.pool.connection() as conn:
-            await require_member(conn, org_id, user, UPLOADERS)
-            if not is_well_formed_id(event_id):
-                raise not_found()
-            cur = await conn.execute(_EVENT_IN_ORG, (event_id, org_id))
-            if await cur.fetchone() is None:
-                raise not_found()
+            await require_event_access(conn, org_id, event_id, user)  # 404 incl. teams
     except ApiError:
         await drain_unread_body(request)
         raise
@@ -106,12 +98,9 @@ async def upload_cover(request: Request) -> JSONResponse:
 
     async with request.app.state.pool.connection() as conn:
         async with conn.transaction():
-            await require_member(conn, org_id, user, UPLOADERS, lock=True)
-            cur = await conn.execute(_LOCK_EVENT_STATUS, (event_id, org_id))
-            row = await cur.fetchone()
-            if row is None:
-                raise not_found()
-            if row[0] == "cancelled":
+            # Re-checked under membership FOR SHARE and the event row FOR NO KEY UPDATE.
+            status = await require_event_access(conn, org_id, event_id, user, lock="update")
+            if status == "cancelled":
                 raise ApiError(409, "event_cancelled", "The event is cancelled")
             await conn.execute(_UPSERT_COVER, (event_id, content_type, data, len(data)))
             await conn.execute(_MARK_HAS_COVER, (event_id,))

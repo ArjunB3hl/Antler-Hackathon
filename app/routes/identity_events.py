@@ -13,6 +13,7 @@ from app.routes.events import (
     patch_event,
     patch_ticket_type,
 )
+from app.routes.members import add_member, change_member_role, list_members, remove_member
 from app.routes.orgs import list_my_orgs
 
 IDENTITY_EVENTS_ROUTES = [
@@ -25,4 +26,8 @@ IDENTITY_EVENTS_ROUTES = [
     Route("/orgs/{org_id}/events/{event_id}/ticket-types/{tt_id}", patch_ticket_type,
           methods=["PATCH"]),
     Route("/events", list_public_events, methods=["GET"]),
+    Route("/orgs/{org_id}/members", list_members, methods=["GET"]),
+    Route("/orgs/{org_id}/members", add_member, methods=["POST"]),
+    Route("/orgs/{org_id}/members/{user_id}", change_member_role, methods=["PATCH"]),
+    Route("/orgs/{org_id}/members/{user_id}", remove_member, methods=["DELETE"]),
 ]

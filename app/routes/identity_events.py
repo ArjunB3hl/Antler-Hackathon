@@ -15,6 +15,7 @@ from app.routes.events import (
 )
 from app.routes.members import add_member, change_member_role, list_members, remove_member
 from app.routes.orgs import list_my_orgs
+from app.routes.teams import add_team_member, create_team, remove_team_member
 
 IDENTITY_EVENTS_ROUTES = [
     Route("/auth/login", login, methods=["POST"]),
@@ -30,4 +31,8 @@ IDENTITY_EVENTS_ROUTES = [
     Route("/orgs/{org_id}/members", add_member, methods=["POST"]),
     Route("/orgs/{org_id}/members/{user_id}", change_member_role, methods=["PATCH"]),
     Route("/orgs/{org_id}/members/{user_id}", remove_member, methods=["DELETE"]),
+    Route("/orgs/{org_id}/teams", create_team, methods=["POST"]),
+    Route("/orgs/{org_id}/teams/{team_id}/members", add_team_member, methods=["POST"]),
+    Route("/orgs/{org_id}/teams/{team_id}/members/{user_id}", remove_team_member,
+          methods=["DELETE"]),
 ]

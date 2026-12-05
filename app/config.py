@@ -53,6 +53,11 @@ def _text(env: Mapping[str, str], name: str) -> str:
     return value
 
 
+# Security audit 23: the largest retry base accepted (one day). 2^3 days is the longest wait
+# (attempt 4), far inside Postgres interval range; 1e20 would overflow make_interval.
+MAX_WEBHOOK_RETRY_BASE_SECONDS = 86400.0
+
+
 def _integer(env: Mapping[str, str], name: str, default: int, minimum: int) -> int:
     raw = (env.get(name) or "").strip() or str(default)
     try:
@@ -64,7 +69,8 @@ def _integer(env: Mapping[str, str], name: str, default: int, minimum: int) -> i
     return value
 
 
-def _positive_number(env: Mapping[str, str], name: str, default: float) -> float:
+def _positive_number(env: Mapping[str, str], name: str, default: float,
+                     maximum: float = math.inf) -> float:
     raw = (env.get(name) or "").strip() or str(default)
     try:
         value = float(raw)
@@ -72,6 +78,8 @@ def _positive_number(env: Mapping[str, str], name: str, default: float) -> float
         raise ConfigError(f"{name} must be a number") from None
     if not math.isfinite(value) or value <= 0:
         raise ConfigError(f"{name} must be a positive number")
+    if value > maximum:
+        raise ConfigError(f"{name} must be at most {maximum:g}")
     return value
 
 
@@ -92,7 +100,8 @@ def load_settings(env: Mapping[str, str] | None = None) -> Settings:
     return Settings(
         order_hold_seconds=_integer(source, "ORDER_HOLD_SECONDS", default=600, minimum=1),
         webhook_retry_base_seconds=_positive_number(
-            source, "WEBHOOK_RETRY_BASE_SECONDS", default=2
+            source, "WEBHOOK_RETRY_BASE_SECONDS", default=2,
+            maximum=MAX_WEBHOOK_RETRY_BASE_SECONDS,
         ),
         webhook_allowed_hosts=_hostnames(source, "WEBHOOK_ALLOWED_HOSTS"),
         database=DatabaseSettings(

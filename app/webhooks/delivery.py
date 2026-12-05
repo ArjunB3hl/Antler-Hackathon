@@ -57,7 +57,7 @@ log = logging.getLogger("gatehouse.webhooks")
 
 MAX_ATTEMPTS = 5
 SEND_TIMEOUT_SECONDS = 5.0
-LEASE_SECONDS = 15  # > resolve (2 s) + send (5 s) budget, so a live send never loses its lease
+LEASE_SECONDS = 30  # > resolve (2 s) + send (5 s) + pool wait (10 s) for the record, so a live send keeps its lease
 MAX_IN_FLIGHT = 16  # sends per worker process at once; also the sender thread count
 PER_ORG_IN_FLIGHT = 4  # of those, the most one organization may hold (a quarter)
 CLAIM_WINDOW_FACTOR = 8  # candidate rows looked at per free slot when claiming

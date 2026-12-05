@@ -136,6 +136,19 @@ class User:
         return headers
 
 
+def why(reply) -> tuple:
+    """A failure message that is safe to print: the status, transport error, elapsed time and
+    the error envelope only (success bodies may carry tokens or ticket codes; never shown)."""
+    envelope = None
+    try:
+        body = reply.json()
+        if isinstance(body, dict) and set(body) == {"error"}:
+            envelope = body["error"]
+    except Exception:
+        pass
+    return (reply.status, getattr(reply, "error", None), round(getattr(reply, "elapsed_ms", 0) or 0), envelope)
+
+
 def assert_error(reply, status: int, code: str) -> None:
     assert reply.status == status, (reply.status, reply.body[:200])
     body = reply.json()
@@ -147,7 +160,7 @@ def register(api) -> User:
     email = f"rw.{uuid.uuid4().hex}@example.test"
     reply = api.send(Request("POST", "/api/auth/register",
                              {"email": email, "password": PASSWORD, "name": "Refund Tester"}))
-    assert reply.status == 201
+    assert reply.status == 201, why(reply)
     data = reply.json()
     return User(data["user"]["id"], email, data["token"])
 
@@ -182,7 +195,7 @@ class Shop:
     def publish(self) -> None:
         reply = self.api.send(Request(
             "POST", f"/api/orgs/{self.org_id}/events/{self.event_id}/publish", headers=self.owner.auth()))
-        assert reply.status == 200
+        assert reply.status == 200, why(reply)
 
     def remaining(self, tt_id: str) -> int:
         reply = self.api.send(Request("GET", f"/api/events/{self.event_id}"))
@@ -194,12 +207,12 @@ def new_shop(api, starts: str = "2030-06-01T19:00", ends: str = "2030-06-01T23:0
     owner = register(api)
     reply = api.send(Request("POST", "/api/orgs",
                              {"name": "Refund Shop", "slug": f"rw-{uuid.uuid4().hex[:16]}"}, owner.auth()))
-    assert reply.status == 201
+    assert reply.status == 201, why(reply)
     org_id = reply.json()["org"]["id"]
     reply = api.send(Request("POST", f"/api/orgs/{org_id}/events", {
         "title": "Show", "timezone": "UTC", "starts_at_local": starts, "ends_at_local": ends,
     }, owner.auth()))
-    assert reply.status == 201
+    assert reply.status == 201, why(reply)
     return Shop(api, owner, org_id, reply.json()["event"]["id"])
 
 

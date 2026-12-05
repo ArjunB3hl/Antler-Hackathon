@@ -156,6 +156,15 @@ def _describe(exc: ValidationError, model: type[StrictBody]) -> str:
 
 async def read_json_object(request: Request, model: type[BodyT]) -> BodyT:
     """Read, decode and validate a JSON object body, or raise 400 or 413."""
+    return validate_json_object(await read_json_dict(request), model)
+
+
+async def read_json_dict(request: Request) -> dict:
+    """Read and decode a JSON object body without validating its fields, or raise 400 or 413.
+
+    For a handler that must resolve one field first (Addendum A: a team named in the body is
+    404 / 403 before the other fields' 400); finish with validate_json_object.
+    """
     raw = await _read_capped_body(request)
     if not raw:
         raise _invalid("Request body must be a JSON object")
@@ -171,6 +180,11 @@ async def read_json_object(request: Request, model: type[BodyT]) -> BodyT:
         raise _invalid("Request body must be a JSON object")
     if _has_unencodable_text(data):
         raise _invalid("Request body contains text that is not valid Unicode")
+    return data
+
+
+def validate_json_object(data: dict, model: type[BodyT]) -> BodyT:
+    """Validate a decoded JSON object against a StrictBody model, or raise 400."""
     try:
         return model.model_validate(data)
     except ValidationError as exc:

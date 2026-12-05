@@ -139,6 +139,7 @@ SELECT NOT EXISTS (SELECT 1 FROM teams WHERE parent_team_id = %(id)s)
    AND NOT EXISTS (SELECT 1 FROM events WHERE team_id = %(id)s)
 """
 _DELETE_TEAM = "DELETE FROM teams WHERE id = %s"
+_LOCK_TEAM = "SELECT 1 FROM teams WHERE id = %s FOR UPDATE"
 
 
 def team_json(row: tuple) -> dict[str, Any]:
@@ -397,6 +398,10 @@ async def delete_team(request: Request) -> Response:
                 await _load_team(conn, team_id, org_id)
                 if role != OWNER:
                     raise forbidden()
+                # Lock order: organization -> team row (never an event lock). Taken BEFORE the
+                # emptiness check: an event create / move holding the row FOR KEY SHARE
+                # commits first and is then seen here (409).
+                await conn.execute(_LOCK_TEAM, (team_id,))
                 cur = await conn.execute(_TEAM_IS_EMPTY, {"id": team_id})
                 if not (await cur.fetchone())[0]:
                     raise _not_empty()

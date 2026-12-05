@@ -164,7 +164,8 @@ async def _promote(
         cur = await conn.execute(_USER, (user_id,))
         email, name = await cur.fetchone()
         await issue_tickets(
-            conn, order_id, event_id, [(ticket_type_id, 1, quote.price_cents)],
+            conn, order_id, event_id,
+            [(ticket_type_id, 1, quote.price_cents, 0, quote.fee_cents, quote.tax_cents)],
             holder_email=email, holder_email_key=email_key(email), holder_name=name,
         )
     cur = await conn.execute(ITEMS_OF_ORDER, (order_id,))

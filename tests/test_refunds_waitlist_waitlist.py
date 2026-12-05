@@ -143,7 +143,9 @@ def test_db_assisted_paid_type_promotion_holds_the_unit_and_fires_webhook(local_
     if orders.status == 200:
         (o,) = orders.json()["items"]
         assert o["status"] == "pending" and o["total_cents"] == 900 and o["expires_at"]
-        assert o["items"] == [{"ticket_type_id": tt, "quantity": 1, "unit_price_cents": 900}]
+        assert o["items"] == [{"ticket_type_id": tt, "quantity": 1, "unit_price_cents": 900,
+                               "unit_discount_cents": 0, "unit_fee_cents": 0, "unit_tax_cents": 0,
+                               "seats": None}]  # Addendum B item shape
 
 
 def test_db_assisted_refund_raced_by_public_buyers_goes_to_the_waiting_user(local_api):

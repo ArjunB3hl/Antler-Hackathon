@@ -46,7 +46,7 @@ from typing import Any
 from psycopg import AsyncConnection
 
 from app.inventory import release_promo_redemptions
-from app.orders import ORDER_COLUMNS, order_json
+from app.orders import ITEM_SEATS_SQL, ORDER_COLUMNS, order_json
 from app.routes.events import EVENT_COLUMNS, event_json
 from app.webhooks.events import EVENT_CANCELLED, ORDER_REFUNDED, record_event
 
@@ -109,8 +109,9 @@ DELETE FROM waitlist_entries w USING ticket_types t
 WHERE w.ticket_type_id = t.id AND t.event_id = %s
 """
 _MARK_CANCELLED = f"UPDATE events SET status = 'cancelled' WHERE id = %s RETURNING {EVENT_COLUMNS}"
-_ITEMS_OF_ORDERS = """
-SELECT i.order_id, i.ticket_type_id, i.quantity, i.unit_price_cents
+_ITEMS_OF_ORDERS = f"""
+SELECT i.order_id, i.ticket_type_id, i.quantity, i.unit_price_cents, i.unit_discount_cents,
+       i.unit_fee_cents, i.unit_tax_cents, {ITEM_SEATS_SQL}
 FROM order_items i JOIN ticket_types t ON t.id = i.ticket_type_id
 WHERE i.order_id = ANY(%s)
 ORDER BY i.order_id, t.seq
@@ -150,8 +151,8 @@ async def cancel_event_cascade(conn: AsyncConnection, event_row: tuple) -> dict[
     if refunded_ids:
         cur = await conn.execute(_ITEMS_OF_ORDERS, (refunded_ids,))
         items: dict[str, list[tuple]] = defaultdict(list)
-        for order_id, tt, qty, price in await cur.fetchall():
-            items[order_id].append((tt, qty, price))
+        for order_id, *item in await cur.fetchall():
+            items[order_id].append(tuple(item))
         for row in refunded_rows:
             await record_event(
                 conn, org_id=org_id, event_type=ORDER_REFUNDED,

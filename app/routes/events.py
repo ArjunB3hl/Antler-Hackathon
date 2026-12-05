@@ -26,7 +26,7 @@ from app.http import StrictBody, format_timestamp, read_json_object
 from app.org_reads import member_snapshot
 from app.orgs import ANY_ROLE, forbidden, not_found, require_member
 from app.pagination import finish_page, read_page
-from app.teams import COVERS_SQL, load_scope, require_team_in_org
+from app.teams import COVERS_SQL, TeamScope, load_scope, require_team_in_org
 from app.timeutil import TimeInputError, event_instants, parse_instant
 from app.validation import (
     Description,
@@ -210,6 +210,30 @@ def _status(event_row: tuple) -> str:
     return event_row[_EVENT_KEYS.index("status")]
 
 
+_EVENT_TEAM = "SELECT team_id FROM events WHERE id = %s AND org_id = %s"
+
+
+async def _require_covered(conn: AsyncConnection, org_id: str, user: dict[str, Any], role: str,
+                           team_id: str | None) -> TeamScope:
+    """Addendum A rule 8: an event the caller does not cover is a 404, exactly like a missing one."""
+    scope = await load_scope(conn, org_id, user["id"], role)
+    if not scope.covers(team_id):
+        raise not_found()
+    return scope
+
+
+async def _require_event_covered(conn: AsyncConnection, event_id: str, org_id: str,
+                                 user: dict[str, Any], role: str) -> TeamScope:
+    """Pre-body check: the event exists in this org (404) and the caller covers it (404)."""
+    if not is_well_formed_id(event_id):
+        raise not_found()
+    cur = await conn.execute(_EVENT_TEAM, (event_id, org_id))
+    row = await cur.fetchone()
+    if row is None:
+        raise not_found()
+    return await _require_covered(conn, org_id, user, role, row[0])
+
+
 # --- org routes ---------------------------------------------------------------------
 
 
@@ -251,16 +275,17 @@ async def create_ticket_type(request: Request) -> JSONResponse:
     org_id = request.path_params["org_id"]
     event_id = request.path_params["event_id"]
     async with request.app.state.pool.connection() as conn:
-        await require_member(conn, org_id, user, EDITORS)
-        await _require_event_in_org(conn, event_id, org_id)
+        role = await require_member(conn, org_id, user, EDITORS)
+        await _require_event_covered(conn, event_id, org_id, user, role)
 
     body = await read_json_object(request, CreateTicketTypeBody)
     sales_start, sales_end = _sales_window(body)
 
     async with request.app.state.pool.connection() as conn:
         async with conn.transaction():
-            await require_member(conn, org_id, user, EDITORS, lock=True)
+            role = await require_member(conn, org_id, user, EDITORS, lock=True)
             event = await _lock_event(conn, event_id, org_id)
+            await _require_covered(conn, org_id, user, role, _event_value(event, "team_id"))
             if _status(event) == "cancelled":
                 raise _event_cancelled()
             cur = await conn.execute(
@@ -281,8 +306,9 @@ async def publish_event(request: Request) -> JSONResponse:
     event_id = request.path_params["event_id"]
     async with request.app.state.pool.connection() as conn:
         async with conn.transaction():
-            await require_member(conn, org_id, user, EDITORS, lock=True)
+            role = await require_member(conn, org_id, user, EDITORS, lock=True)
             event = await _lock_event(conn, event_id, org_id)
+            await _require_covered(conn, org_id, user, role, _event_value(event, "team_id"))
             status = _status(event)
             if status == "cancelled":
                 raise _event_cancelled()
@@ -334,6 +360,8 @@ class PatchEventBody(StrictBody):
     timezone: TimeZoneName = None  # type: ignore[assignment]
     starts_at_local: LocalTime = None  # type: ignore[assignment]
     ends_at_local: LocalTime = None  # type: ignore[assignment]
+    # Addendum A: omitted keeps the team; explicit null asks to move the event to no team.
+    team_id: str | None = None
 
 
 class PatchTicketTypeBody(StrictBody):
@@ -372,7 +400,7 @@ _LOCK_TICKET_TYPE = (
 _UPDATE_EVENT = f"""
 UPDATE events
 SET title = %s, description = %s, timezone = %s, starts_at_local = %s, ends_at_local = %s,
-    starts_at = %s, ends_at = %s
+    starts_at = %s, ends_at = %s, team_id = %s
 WHERE id = %s
 RETURNING {EVENT_COLUMNS}
 """
@@ -450,16 +478,27 @@ async def patch_event(request: Request) -> JSONResponse:
     org_id = request.path_params["org_id"]
     event_id = request.path_params["event_id"]
     async with request.app.state.pool.connection() as conn:
-        await require_member(conn, org_id, user, EDITORS)
-        await _require_event_in_org(conn, event_id, org_id)
+        role = await require_member(conn, org_id, user, EDITORS)
+        await _require_event_covered(conn, event_id, org_id, user, role)
 
     body = await read_json_object(request, PatchEventBody)
     sent = body.model_fields_set
 
     async with request.app.state.pool.connection() as conn:
         async with conn.transaction():
-            await require_member(conn, org_id, user, EDITORS, lock=True)
+            role = await require_member(conn, org_id, user, EDITORS, lock=True)
             event = await _lock_event(conn, event_id, org_id)
+            current_team = _event_value(event, "team_id")
+            scope = await _require_covered(conn, org_id, user, role, current_team)
+            new_team = body.team_id if "team_id" in sent else current_team
+            if new_team != current_team:
+                # Addendum A "Events and teams": a team of this org (404); then the org owner,
+                # or a lead of BOTH the current and the new team (nobody but the owner leads
+                # "no team", so a lead cannot move an event to or from no team); else 403.
+                if new_team is not None:
+                    await require_team_in_org(conn, new_team, org_id)
+                if not (scope.leads(current_team) and scope.leads(new_team)):
+                    raise forbidden()
             merged = {
                 key: getattr(body, key) if key in sent else _event_value(event, key)
                 for key in _EVENT_FIELDS
@@ -480,7 +519,7 @@ async def patch_event(request: Request) -> JSONResponse:
                 (
                     merged["title"], merged["description"], merged["timezone"],
                     merged["starts_at_local"], merged["ends_at_local"], starts_at, ends_at,
-                    event_id,
+                    new_team, event_id,
                 ),
             )
             row = await cur.fetchone()
@@ -493,8 +532,8 @@ async def patch_ticket_type(request: Request) -> JSONResponse:
     event_id = request.path_params["event_id"]
     tt_id = request.path_params["tt_id"]
     async with request.app.state.pool.connection() as conn:
-        await require_member(conn, org_id, user, EDITORS)
-        await _require_event_in_org(conn, event_id, org_id)
+        role = await require_member(conn, org_id, user, EDITORS)
+        await _require_event_covered(conn, event_id, org_id, user, role)
         await _require_ticket_type_in_event(conn, tt_id, event_id)
 
     body = await read_json_object(request, PatchTicketTypeBody)
@@ -504,8 +543,9 @@ async def patch_ticket_type(request: Request) -> JSONResponse:
 
     async with request.app.state.pool.connection() as conn:
         async with conn.transaction():
-            await require_member(conn, org_id, user, EDITORS, lock=True)
+            role = await require_member(conn, org_id, user, EDITORS, lock=True)
             event = await _lock_event(conn, event_id, org_id)
+            await _require_covered(conn, org_id, user, role, _event_value(event, "team_id"))
             cur = await conn.execute(_LOCK_TICKET_TYPE, (tt_id, event_id))
             current = await cur.fetchone()
             if current is None:

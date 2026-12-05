@@ -34,7 +34,9 @@ def _api() -> LocalAPI:
         base = os.environ.get("APP_BASE_URL")
         if not base:
             raise RuntimeError("team fixtures need APP_BASE_URL set explicitly")
-        _client = LocalAPI(base)
+        # Fixture setup is many small writes; on a loaded host 5 s (the harness default) is not
+        # enough. This bounds nothing a test asserts.
+        _client = LocalAPI(base, timeout=30.0)
     return _client
 
 

@@ -357,9 +357,10 @@ def test_add_racing_remove_of_the_same_user(local_api, send_together, pair):
         assert (x.id in roles(local_api, a, org["id"])) == (r_remove.status == 404)
 
 
-def test_db_assisted_mutual_demotion_forced_overlap(local_api, send_together, pair, db_sql):
+@pytest.mark.parametrize("action", ["demote", "remove"])
+def test_db_assisted_mutual_forced_overlap(local_api, send_together, pair, db_sql, action):
     """Both requests queue on the org-row lock held from psql, so they overlap by construction:
-    exactly one 200 and one 409 last_owner, whatever the host speed."""
+    exactly one success and one 409 last_owner, whatever the host speed."""
     import os
     import shlex
     import subprocess
@@ -382,12 +383,20 @@ def test_db_assisted_mutual_demotion_forced_overlap(local_api, send_together, pa
                          "AND state = 'active' AND pid <> pg_backend_pid()") == "0":
                 assert time.monotonic() < deadline, "lock holder never started"
                 time.sleep(0.2)
-            r1, r2 = send_together(
-                Request("PATCH", f"{members_path(org_id)}/{b.id}", {"role": "staff"}, a.auth),
-                Request("PATCH", f"{members_path(org_id)}/{a.id}", {"role": "staff"}, b.auth),
-            )
+            if action == "demote":
+                ok = 200
+                r1, r2 = send_together(
+                    Request("PATCH", f"{members_path(org_id)}/{b.id}", {"role": "staff"}, a.auth),
+                    Request("PATCH", f"{members_path(org_id)}/{a.id}", {"role": "staff"}, b.auth),
+                )
+            else:
+                ok = 204
+                r1, r2 = send_together(
+                    Request("DELETE", f"{members_path(org_id)}/{b.id}", headers=a.auth),
+                    Request("DELETE", f"{members_path(org_id)}/{a.id}", headers=b.auth),
+                )
         finally:
             holder.wait(timeout=60)
-        assert sorted([r1.status, r2.status]) == [200, 409]
+        assert sorted([r1.status, r2.status]) == [ok, 409]
         assert (r1 if r1.status == 409 else r2).json()["error"]["code"] == "last_owner"
         assert_one_owner_left(local_api, a, b, org_id)

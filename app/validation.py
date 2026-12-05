@@ -78,3 +78,17 @@ LocalTime = Annotated[str, AfterValidator(_check_local_time)]
 PriceCents = Annotated[int, AfterValidator(_range(0, 100_000_000))]
 Quantity = Annotated[int, AfterValidator(_range(1, 1_000_000))]
 MaxPerOrder = Annotated[int, AfterValidator(_range(1, 1_000))]
+# Addendum B: service fee per ticket and event tax rate in basis points.
+FeeCents = Annotated[int, AfterValidator(_range(0, 100_000_000))]
+TaxRateBps = Annotated[int, AfterValidator(_range(0, 2_500))]
+
+_SEAT_LABEL = re.compile(r"[A-Za-z0-9-]{1,10}")
+
+
+def _check_seat_label(value: str) -> str:
+    if _SEAT_LABEL.fullmatch(value) is None:
+        raise ValueError("must be 1 to 10 letters, digits or hyphens")
+    return value
+
+
+SeatLabel = Annotated[str, AfterValidator(_check_seat_label)]

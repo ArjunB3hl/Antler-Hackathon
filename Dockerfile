@@ -1,4 +1,5 @@
 # Gatehouse API image. Migrations run before the server starts; see the CMD.
+# app.serve starts uvicorn (4 workers) with the logging configuration from app.logging_setup.
 FROM python:3.13-slim
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
@@ -21,4 +22,4 @@ USER 10001
 
 EXPOSE 8080
 
-CMD ["sh", "-ec", "python -m app.migrate && exec uvicorn app.main:app --host 0.0.0.0 --port 8080 --workers 4 --no-server-header --timeout-graceful-shutdown 5"]
+CMD ["sh", "-ec", "python -m app.migrate && exec python -m app.serve"]

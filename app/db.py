@@ -63,7 +63,8 @@ def connect_with_retry(
             return psycopg.connect(conninfo, autocommit=True)
         except psycopg.OperationalError as exc:
             if time.monotonic() >= deadline:
+                # The libpq error text is deliberately not kept: logs carry types only.
                 raise DatabaseUnavailable(
-                    f"database not reachable within {budget_seconds:.0f}s: {exc}"
+                    f"database not reachable within {budget_seconds:.0f}s ({type(exc).__name__})"
                 ) from None
             time.sleep(interval_seconds)

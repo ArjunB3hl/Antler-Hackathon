@@ -4,6 +4,11 @@ A migration is either `NNNN_name.sql` (run as one script) or `NNNN_name.py`
 exposing `migrate(conn)`, for changes SQL cannot express (such as recomputing a
 Python-defined key). Each file runs in its own transaction and is recorded in
 schema_migrations under its file stem.
+
+Failure output never includes exception text, SQL statements, DETAIL lines or
+the connection string: only a fixed category, the migration version, the
+exception type and, for database errors, the SQLSTATE. The one exception is
+MigrationRefused, whose message is written by the migration and names ids only.
 A session-level advisory lock keeps two migrators from running at once. The
 process exits non-zero on any failure, so the API container never starts on a
 partial schema.
@@ -20,6 +25,7 @@ import psycopg
 
 from app.config import ConfigError, load_settings
 from app.db import DatabaseUnavailable, MigrationRefused, conninfo_for, connect_with_retry
+from app.logging_setup import escape_text
 
 MIGRATIONS_DIR = Path(__file__).resolve().parent / "migrations"
 # Arbitrary constant shared by every migrator. It must never change once used.
@@ -31,6 +37,15 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
     applied_at timestamptz NOT NULL DEFAULT now()
 )
 """
+
+
+class MigrationFailed(Exception):
+    """A migration file raised. Carries the version and the original exception."""
+
+    def __init__(self, version: str, cause: BaseException) -> None:
+        super().__init__(version)
+        self.version = version
+        self.cause = cause
 
 
 def migration_files() -> list[Path]:
@@ -78,17 +93,47 @@ def apply_migrations(conn: psycopg.Connection) -> list[str]:
             version = path.stem
             if version in recorded:
                 continue
-            with conn.transaction():
-                _run_one(conn, path)
-                with conn.cursor() as cur:
-                    cur.execute(
-                        "INSERT INTO schema_migrations (version) VALUES (%s)", (version,)
-                    )
+            try:
+                with conn.transaction():
+                    _run_one(conn, path)
+                    with conn.cursor() as cur:
+                        cur.execute(
+                            "INSERT INTO schema_migrations (version) VALUES (%s)", (version,)
+                        )
+            except MigrationRefused:
+                raise
+            except Exception as exc:
+                raise MigrationFailed(version, exc) from None
             applied.append(version)
         return applied
     finally:
         with conn.cursor() as cur:
             cur.execute("SELECT pg_advisory_unlock(%s)", (MIGRATION_LOCK_KEY,))
+
+
+def _sqlstate(exc: BaseException) -> str:
+    state = getattr(exc, "sqlstate", None) if isinstance(exc, psycopg.Error) else None
+    return f" sqlstate={state}" if state else ""
+
+
+def describe_failure(exc: BaseException) -> str:
+    """One line for stderr: category, version, type, SQLSTATE. Never str(exc) of a foreign error."""
+    if isinstance(exc, MigrationFailed):
+        cause = exc.cause
+        return (
+            f"migration failed: category=migration_error version={exc.version} "
+            f"type={type(cause).__name__}{_sqlstate(cause)}"
+        )
+    if isinstance(exc, MigrationRefused):
+        # Written by our own migrations: a count and user ids, never emails or keys.
+        return f"migration failed: category=refused detail={exc}"
+    if isinstance(exc, ConfigError):
+        return "migration failed: category=configuration type=ConfigError"
+    if isinstance(exc, DatabaseUnavailable):
+        return "migration failed: category=database_unreachable type=DatabaseUnavailable"
+    if isinstance(exc, psycopg.Error):
+        return f"migration failed: category=database_error type={type(exc).__name__}{_sqlstate(exc)}"
+    return f"migration failed: category=unexpected type={type(exc).__name__}"
 
 
 def main() -> int:
@@ -97,8 +142,8 @@ def main() -> int:
         conninfo = conninfo_for(settings.database)
         with connect_with_retry(conninfo) as conn:
             applied = apply_migrations(conn)
-    except (ConfigError, DatabaseUnavailable, MigrationRefused, psycopg.Error) as exc:
-        print(f"migration failed: {exc}", file=sys.stderr)
+    except Exception as exc:
+        print(escape_text(describe_failure(exc)), file=sys.stderr)
         return 1
     if applied:
         print(f"applied migrations: {', '.join(applied)}")

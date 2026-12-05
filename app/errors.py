@@ -12,6 +12,8 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 
+from app.logging_setup import new_error_id, safe_method, safe_path
+
 log = logging.getLogger("gatehouse.errors")
 
 # Status-to-code mapping for framework errors that carry no code of their own.
@@ -73,12 +75,15 @@ async def handle_http_exception(request: Request, exc: Exception) -> JSONRespons
 
 
 async def handle_unexpected(request: Request, exc: Exception) -> JSONResponse:
-    # The stack trace goes to the server log only. The client gets a fixed message.
+    # Logged once, here. app.logging_setup renders the exception as its type,
+    # file:line:function frames and an error id, never its message. The client
+    # gets a fixed body. app.main.ContainUnhandled keeps uvicorn from logging it again.
     log.error(
         "unhandled error on %s %s",
-        request.method,
-        request.url.path,
+        safe_method(request.method),
+        safe_path(request.url.path),
         exc_info=exc,
+        extra={"error_id": new_error_id()},
     )
     return error_response(500, "internal_error", "Internal server error")
 

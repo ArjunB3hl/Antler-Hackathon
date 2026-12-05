@@ -39,7 +39,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 
 from app.auth import authenticate
-from app.csvio import MAX_IMPORT_BYTES, export_csv, parse_import
+from app.csvio import MAX_IMPORT_BYTES, export_header_bytes, export_rows_bytes, parse_import
 from app.door_access import require_event_access
 from app.errors import ApiError
 from app.http import format_timestamp
@@ -170,28 +170,42 @@ async def list_attendees(request: Request) -> JSONResponse:
 # --- export --------------------------------------------------------------------------
 
 
+EXPORT_READ_BATCH = 1_000
+
+
+async def export_bytes(conn, event_id: str) -> bytearray:
+    """The whole CSV, encoded, read through a server-side cursor EXPORT_READ_BATCH rows at a
+    time (each awaited fetch lets the event loop run). Must run inside a transaction."""
+    out = bytearray(export_header_bytes())
+    async with conn.cursor(name=f"export_{uuid.uuid4().hex}") as cur:
+        await cur.execute(_EXPORT, (event_id,))
+        while True:
+            rows = await cur.fetchmany(EXPORT_READ_BATCH)
+            if not rows:
+                return out
+            out += export_rows_bytes(
+                (
+                    ticket_id, email, name, ticket_type, seat or "", status,
+                    format_timestamp(checked_in_at) if checked_in_at is not None else "",
+                )
+                for ticket_id, email, name, ticket_type, seat, status, checked_in_at in rows
+            )
+
+
 async def export_attendees(request: Request) -> Response:
     user = await authenticate(request)
     org_id = request.path_params["org_id"]
     event_id = request.path_params["event_id"]
     async with request.app.state.pool.connection() as conn:
         # One snapshot for membership, event and every row (EVENT-LIST-AUTH). The rows are
-        # read in full inside it, then the snapshot closes before anything is sent, so a
-        # slow client never holds a transaction open.
+        # read in batches inside it, then the snapshot closes and the connection goes back
+        # to the pool before anything is sent, so a slow client never holds either.
         async with conn.transaction():
             await conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
             await require_event_access(conn, org_id, event_id, user)
-            cur = await conn.execute(_EXPORT, (event_id,))
-            rows = await cur.fetchall()
-    text = export_csv(
-        (
-            ticket_id, email, name, ticket_type, seat or "", status,
-            format_timestamp(checked_in_at) if checked_in_at is not None else "",
-        )
-        for ticket_id, email, name, ticket_type, seat, status, checked_in_at in rows
-    )
+            body = await export_bytes(conn, event_id)
     return Response(
-        text.encode("utf-8"),
+        memoryview(body),
         media_type="text/csv; charset=utf-8",
         headers={"Content-Disposition": 'attachment; filename="attendees.csv"'},
     )

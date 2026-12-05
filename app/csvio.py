@@ -131,11 +131,25 @@ def _skip_padding(value: str) -> str:
     return ""
 
 
-def export_csv(rows: Iterable[Iterable[str]]) -> str:
-    """Header plus one line per row; every cell passes through `safe_cell`."""
+def _csv_lines(rows: Iterable[Iterable[str]], *, neutralize: bool) -> str:
     out = io.StringIO()
     writer = csv.writer(out, quoting=csv.QUOTE_MINIMAL, lineterminator="\r\n")
-    writer.writerow(EXPORT_COLUMNS)
     for row in rows:
-        writer.writerow([safe_cell(cell) for cell in row])
+        writer.writerow([safe_cell(cell) for cell in row] if neutralize else list(row))
     return out.getvalue()
+
+
+def export_header_bytes() -> bytes:
+    """The export's header line, UTF-8."""
+    return _csv_lines([EXPORT_COLUMNS], neutralize=False).encode("utf-8")
+
+
+def export_rows_bytes(rows: Iterable[Iterable[str]]) -> bytes:
+    """Some export lines, UTF-8; every cell passes through `safe_cell`. Rows are written one
+    by one, so batches written in order and joined are byte for byte one export_csv."""
+    return _csv_lines(rows, neutralize=True).encode("utf-8")
+
+
+def export_csv(rows: Iterable[Iterable[str]]) -> str:
+    """Header plus one line per row; every cell passes through `safe_cell`."""
+    return (export_header_bytes() + export_rows_bytes(rows)).decode("utf-8")

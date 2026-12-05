@@ -220,3 +220,91 @@ def test_db_assisted_check_in_waits_for_a_void_holding_the_ticket_row(local_api,
     voider.join()
     assert_error(reply, 409, "ticket_void")
     assert db_sql(f"SELECT status, checked_in_at IS NULL FROM tickets WHERE id = '{tid}'") == "void|t"
+
+
+def test_db_assisted_check_in_records_one_webhook_event_without_the_code(local_api, door, db_sql):
+    import json as _json
+
+    [ticket] = buy_free(local_api, door.owner, door.event_id, door.tt_id)
+    assert scan(local_api, door, ticket.code).status == 200
+    assert scan(local_api, door, ticket.code).status == 409  # a refused scan records nothing
+    org = checked_id(door.org_id)
+    bodies = db_sql(
+        f"SELECT body FROM webhook_events WHERE org_id = '{org}' AND type = 'ticket.checked_in'"
+    ).splitlines()
+    assert len(bodies) == 1
+    event = _json.loads(bodies[0])
+    assert event["type"] == "ticket.checked_in"
+    assert event["data"]["ticket"]["id"] == ticket.id
+    assert event["data"]["ticket"]["status"] == "checked_in"
+    assert "code" not in event["data"]["ticket"]
+    assert ticket.code not in bodies[0]
+
+
+def test_db_assisted_check_in_on_a_cancelled_event_is_event_cancelled(local_api, door, db_sql):
+    [ticket] = buy_free(local_api, door.owner, door.event_id, door.tt_id)
+    db_sql(f"UPDATE events SET status = 'cancelled' WHERE id = '{checked_id(door.event_id)}'")
+    assert_error(scan(local_api, door, ticket.code), 409, "event_cancelled")
+    assert_error(scan(local_api, door, "x" * 32), 409, "event_cancelled")
+    assert db_sql(f"SELECT status FROM tickets WHERE id = '{checked_id(ticket.id)}'") == "valid"
+
+
+def test_db_assisted_cancellation_racing_imports_and_check_ins_leaves_nothing_live(
+    local_api, door, db_sql
+):
+    """A cancellation (simulated in SQL like the cancel cascade: event row FOR NO KEY UPDATE,
+    status cancelled, every ticket void, sold reset) races check-ins and CSV imports.
+    Once it has committed, no valid or checked_in ticket and no positive sold count may
+    remain on the event, and no request may answer 5xx.
+    """
+    import threading
+    import time
+
+    from tests.door_helpers import csv_bytes, import_csv
+
+    tickets = buy_free(local_api, door.owner, door.event_id, door.tt_id, 12)
+    eid = checked_id(door.event_id)
+    cancel = (
+        f"BEGIN; SELECT 1 FROM events WHERE id = '{eid}' FOR NO KEY UPDATE; "
+        "SELECT pg_sleep(0.3); "
+        f"UPDATE events SET status = 'cancelled' WHERE id = '{eid}'; "
+        f"UPDATE tickets SET status = 'void' WHERE event_id = '{eid}' AND status <> 'void'; "
+        f"UPDATE ticket_types SET sold = 0, held = 0 WHERE event_id = '{eid}'; COMMIT;"
+    )
+    results: list[int | None] = []
+    lock = threading.Lock()
+
+    def check_in_one(t):
+        r = scan(local_api, door, t.code)
+        with lock:
+            results.append(r.status)
+
+    def import_some(i):
+        data = csv_bytes([(f"race{i}x{j}@example.test", f"Race {j}", "General admission")
+                          for j in range(5)])
+        r = import_csv(door.org_id, door.event_id, data, door.owner)
+        with lock:
+            results.append(r.status)
+
+    workers = [threading.Thread(target=check_in_one, args=(t,)) for t in tickets]
+    workers += [threading.Thread(target=import_some, args=(i,)) for i in range(6)]
+    canceller = threading.Thread(target=db_sql, args=(cancel,))
+    for w in workers[::2]:
+        w.start()
+    canceller.start()
+    time.sleep(0.05)
+    for w in workers[1::2]:
+        w.start()
+    for w in workers:
+        w.join()
+    canceller.join()
+
+    assert all(s is not None and s < 500 for s in results), results
+    assert set(results) <= {200, 409}
+    live = db_sql(
+        f"SELECT count(*) FROM tickets WHERE event_id = '{eid}' AND status IN ('valid', 'checked_in')"
+    )
+    assert live == "0"
+    assert db_sql(f"SELECT coalesce(max(sold), 0) FROM ticket_types WHERE event_id = '{eid}'") == "0"
+    # After the cancellation every further request is refused as cancelled.
+    assert_error(scan(local_api, door, tickets[0].code), 409, "event_cancelled")

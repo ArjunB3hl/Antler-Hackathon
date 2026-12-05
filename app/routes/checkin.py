@@ -2,8 +2,9 @@
 
 Order: authenticate (401); membership and event-in-org (404); body (400); then one
 transaction, following the global lock order (membership -> event -> ticket):
-membership re-checked FOR SHARE; event row FOR SHARE (a concurrent cancellation,
-which takes it FOR NO KEY UPDATE, is ordered wholly before or after us); the ticket
+membership re-checked FOR SHARE; event row FOR SHARE, status re-read (cancelled ->
+409 event_cancelled; a concurrent cancellation takes this row FOR NO KEY UPDATE, so it
+is ordered wholly before or after us and nothing of ours lands after it); the ticket
 row found through the unique index on `code` (scoped to this event) and locked
 FOR NO KEY UPDATE; its status re-read from the locked row and judged (`valid` ->
 check in, `checked_in` -> 409 already_checked_in, `void` -> 409 ticket_void, no row
@@ -26,6 +27,7 @@ from app.orders import TICKET_COLUMNS, ticket_json
 from app.orgs import ANY_ROLE, not_found, require_member
 from app.txretry import with_deadlock_retry
 from app.validation import has_control, is_well_formed_id
+from app.webhooks.events import record_event
 
 CHECKERS = ANY_ROLE
 MAX_CODE_LENGTH = 256
@@ -36,7 +38,7 @@ class CheckInBody(StrictBody):
 
 
 _EVENT_IN_ORG = "SELECT 1 FROM events WHERE id = %s AND org_id = %s"
-_EVENT_FOR_SHARE = "SELECT 1 FROM events WHERE id = %s AND org_id = %s FOR SHARE"
+_EVENT_FOR_SHARE = "SELECT status FROM events WHERE id = %s AND org_id = %s FOR SHARE"
 _LOCK_TICKET = (
     "SELECT id, status FROM tickets WHERE code = %s AND event_id = %s FOR NO KEY UPDATE"
 )
@@ -77,8 +79,11 @@ async def check_in(request: Request) -> JSONResponse:
         async with conn.transaction():
             await require_member(conn, org_id, user, CHECKERS, lock=True)
             cur = await conn.execute(_EVENT_FOR_SHARE, (event_id, org_id))
-            if await cur.fetchone() is None:
+            event = await cur.fetchone()
+            if event is None:
                 raise not_found()
+            if event[0] == "cancelled":  # judged under the event lock (CANCEL-LOCK)
+                raise ApiError(409, "event_cancelled", "The event is cancelled")
             cur = await conn.execute(_LOCK_TICKET, (code, event_id))
             locked = await cur.fetchone()
             if locked is None:
@@ -93,8 +98,11 @@ async def check_in(request: Request) -> JSONResponse:
             if row is None:  # cannot happen while the row lock is held; never a 200
                 raise _already_checked_in()
             ticket = ticket_json(row)
-            # WEBHOOK: record_event(conn, org_id=org_id, event_type="ticket.checked_in",
-            #                       data={"ticket": webhook_ticket(ticket)})
+            # Committed exactly with the check-in. record_event strips `code` keys too.
+            await record_event(
+                conn, org_id=org_id, event_type="ticket.checked_in",
+                data={"ticket": webhook_ticket(ticket)},
+            )
             return ticket
 
     ticket = await with_deadlock_retry(request.app.state.pool, work)

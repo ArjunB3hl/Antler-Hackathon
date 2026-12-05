@@ -525,3 +525,17 @@ def test_db_assisted_export_neutralizes_cells_written_by_other_paths(local_api, 
     assert records[0]["name"] == "'\tTAB"
     assert records[0]["email"] == "'=x@example.test"
     assert records[1]["name"] == "'\rCR\nsecond line"
+
+
+def test_cursor_from_one_query_is_refused_on_another(local_api, ev):
+    do_import(ev, csv_bytes(rows(5)))
+    cursor = list_page(local_api, ev, "?q=guest&limit=2").json()["next_cursor"]
+    assert cursor
+    assert list_page(local_api, ev, f"?q=guest&limit=2&cursor={cursor}").status == 200
+    assert_error_body(*sb(list_page(local_api, ev, f"?q=other&cursor={cursor}")), 400, "validation_error")
+    assert_error_body(*sb(list_page(local_api, ev, f"?cursor={cursor}")), 400, "validation_error")
+
+
+def test_q_with_control_characters_or_too_long_is_400(local_api, ev):
+    assert_error_body(*sb(list_page(local_api, ev, "?q=%00")), 400, "validation_error")
+    assert_error_body(*sb(list_page(local_api, ev, "?q=" + "a" * 201)), 400, "validation_error")

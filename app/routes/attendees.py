@@ -4,7 +4,8 @@ GET  /api/orgs/{orgId}/events/{eventId}/attendees         paginated tickets, `?q
 GET  /api/orgs/{orgId}/events/{eventId}/attendees.csv     every ticket, spreadsheet-safe CSV
 POST /api/orgs/{orgId}/events/{eventId}/attendees/import  multipart `file` -> {imported, errors}
 
-List: one indexed query per page on tickets (event_id, seq), oldest first. Items are
+List: one indexed query per page on tickets (event_id, seq), oldest first, through
+the shared pagination contract (app.pagination; the cursor scope binds event and `q`). Items are
 the ticket objects (app.orders.ticket_json) without `code`. `q` matches a
 case-insensitive substring of holder name or email; `%`, `_` and `\\` are escaped so
 they match literally, and the pattern is a bound parameter.
@@ -35,14 +36,11 @@ from app.identity import email_key
 from app.inventory import expire_due_orders
 from app.orders import TICKET_COLUMNS, ticket_json
 from app.orgs import ANY_ROLE, not_found, require_member
+from app.pagination import finish_page, read_page
 from app.txretry import with_deadlock_retry
 from app.uploads import drain_unread_body, read_upload
 from app.validation import has_control, is_well_formed_id
 
-try:  # The shared pagination module (identity-events writer) replaces the stand-in.
-    from app.pagination import finish_page, read_page
-except ImportError:  # TEMP: delete app/door_pagination.py once app.pagination is merged
-    from app.door_pagination import finish_page, read_page
 
 ATTENDEE_VIEWERS = ANY_ROLE
 MAX_QUERY_LENGTH = 200
@@ -134,12 +132,13 @@ def like_pattern(q: str) -> str:
 
 async def list_attendees(request: Request) -> JSONResponse:
     _, _, event_id = await _member_and_event(request)
-    scope = f"event-attendees:{event_id}"
-    page = read_page(request, scope)
     q = request.query_params.get("q", "")
     if len(q) > MAX_QUERY_LENGTH or has_control(q):
         raise ApiError(400, "validation_error", f"q must be at most {MAX_QUERY_LENGTH} characters "
                        "with no control characters")
+    # The filter is part of the scope: a cursor from one `q` is refused on another.
+    scope = f"event-attendees:{event_id}:{q}"
+    page = read_page(request, scope)
     async with request.app.state.pool.connection() as conn:
         if q:
             pattern = like_pattern(q)

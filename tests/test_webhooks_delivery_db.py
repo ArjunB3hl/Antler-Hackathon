@@ -3,7 +3,8 @@
 Run the stack under test with
     WEBHOOK_ALLOWED_HOSTS=host.docker.internal WEBHOOK_RETRY_BASE_SECONDS=0.5
 and set APP_BASE_URL and GATEHOUSE_COMPOSE; WEBHOOK_TEST_RETRY_BASE must match the stack's
-base (default 0.5). A receiver runs in this process on 127.0.0.1; the api container reaches it
+base (default 0.5). Tests skip when the stack does not allow-list the receiver host. The
+restart test also needs WEBHOOK_TEST_ALLOW_RESTART=1, because it restarts the api container. A receiver runs in this process on 127.0.0.1; the api container reaches it
 as host.docker.internal (Docker Desktop; on Linux add host-gateway, see docs/as-built/webhooks.md).
 Events are produced by the real record_event inside the api container.
 """
@@ -23,7 +24,7 @@ import pytest
 from tests.http_harness import Request
 from tests.webhooks_support import (  # noqa: F401  (require_own_stack is an autouse fixture)
     ALLOWED_HOST, Receiver, api_logs, checked_id, compose, compose_prefix, create_org, create_webhook,
-    psql, record_events, register, require_own_stack,
+    psql, record_events, register, require_allow_listed_receiver, require_own_stack,
 )
 
 BASE = float(os.environ.get("WEBHOOK_TEST_RETRY_BASE", "0.5"))
@@ -33,8 +34,9 @@ WAIT = 60.0
 
 
 @pytest.fixture
-def receiver():
+def receiver(local_api):
     compose_prefix()  # skip early without GATEHOUSE_COMPOSE
+    require_allow_listed_receiver(local_api)
     r = Receiver("127.0.0.1")
     yield r
     r.close()
@@ -233,6 +235,9 @@ def test_db_assisted_blocked_address_at_delivery_sends_nothing(org_setup):
 
 
 def test_db_assisted_restart_mid_delivery_keeps_one_logical_delivery(org_setup, receiver, local_api):
+    # Restarts the api of the stack GATEHOUSE_COMPOSE names: opt in explicitly.
+    if os.environ.get("WEBHOOK_TEST_ALLOW_RESTART") != "1":
+        pytest.skip("set WEBHOOK_TEST_ALLOW_RESTART=1 to let this test restart the api container")
     api, owner, org = org_setup
     hook, path = _hook(api, owner, org, receiver, ["event.cancelled"])
     receiver.plan = lambda p, n: (200, 4.0, {}) if n == 1 else (200, 0, {})

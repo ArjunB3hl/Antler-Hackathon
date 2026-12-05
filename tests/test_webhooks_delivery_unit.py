@@ -196,3 +196,22 @@ def test_real_tls_context_verifies_certificates(monkeypatch):
     import ssl
     context = ssl.create_default_context()
     assert context.check_hostname and context.verify_mode == ssl.CERT_REQUIRED
+
+
+def test_delivery_lookup_never_queues_behind_slow_lookups(monkeypatch):
+    import threading
+
+    def resolver(host, port):
+        if host.startswith("blackhole"):
+            time.sleep(3.0)
+        return [ipaddress.ip_address("93.184.215.14")]
+    monkeypatch.setattr(urlpolicy, "_getaddrinfo", resolver)
+    stuck = [threading.Thread(target=urlpolicy.evaluate_for_delivery, args=(f"https://blackhole{i}.example/h", ()),
+                              daemon=True) for i in range(40)]
+    for t in stuck:
+        t.start()
+    time.sleep(0.1)
+    started = time.monotonic()
+    result = urlpolicy.evaluate_for_delivery("https://healthy.example/h", ())
+    assert result.verdict is urlpolicy.Verdict.PERMITTED
+    assert time.monotonic() - started < 1.0

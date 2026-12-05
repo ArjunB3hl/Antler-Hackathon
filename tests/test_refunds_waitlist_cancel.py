@@ -246,9 +246,9 @@ def test_db_assisted_large_event_cancels_in_one_request(local_api):
         f"INSERT INTO order_items (order_id, ticket_type_id, quantity, unit_price_cents) "
         f"SELECT id, '{t}', 2, 100 FROM big; "
         "INSERT INTO tickets (id, order_id, event_id, ticket_type_id, holder_email, holder_email_key, "
-        "holder_name, code, price_cents) "
+        "holder_name, code, price_cents, price_paid_cents) "  # Addendum B: the paid snapshot
         f"SELECT gen_random_uuid()::text, b.id, '{e}', '{t}', 'big@example.test', 'big@example.test', 'Big', "
-        "replace(gen_random_uuid()::text, '-', '') || replace(gen_random_uuid()::text, '-', ''), 100 "
+        "replace(gen_random_uuid()::text, '-', '') || replace(gen_random_uuid()::text, '-', ''), 100, 100 "
         "FROM big b CROSS JOIN generate_series(1, 2); "
         "INSERT INTO ledger_entries (id, org_id, order_id, type, amount_cents) "
         f"SELECT gen_random_uuid()::text, '{org}', id, 'payment', 200 FROM big; "

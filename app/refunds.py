@@ -17,19 +17,24 @@ Checks, in the spec's order (400 before 409), all before any write:
   409 `ticket_checked_in`  a requested ticket is checked in.
 The 409 order lives in `_STATE_CHECKS`, one place, so it can be changed in one line.
 
-Writes, in one transaction: tickets -> `void`; per ticket type `sold = sold - n`, then the
-release hook `app.waitlist.on_inventory_released` (still holding the ticket-type lock, so
-released units go to the waitlist before any public order can take them); the order becomes
-`refunded` when none of its tickets is left un-voided, else `partially_refunded`; ONE `refund`
-ledger entry for the sum of the voided tickets' `price_cents` (0 for free tickets, still
-written); the refund row; the `order.refunded` webhook event. The amount comes from the
-voiding statement's own RETURNING rows, so the ledger and the void set cannot disagree.
+Writes, in one transaction: tickets -> `void` with `refunded_cents = price_paid_cents +
+tax_cents` (Addendum B: the price snapshot taken at checkout; fees are NOT refunded) in the
+same UPDATE; per ticket type `sold = sold - n`, the exact seats of the voided tickets freed
+(`app.seats.free_seats`), then the release hook `app.waitlist.on_inventory_released` with
+those `seat_ids` (still holding the ticket-type lock, so released units and seats go to the
+waitlist before any public order can take them); the order becomes `refunded` when none of
+its tickets is left un-voided, else `partially_refunded`; ONE `refund` ledger entry for the sum
+of the voided tickets' `refunded_cents` (0 for free tickets, still written); the refund row;
+the `order.refunded` webhook event. The amount comes from the voiding statement's own
+RETURNING rows, so the ledger, the refund and the tickets' `refunded_cents` cannot disagree.
+A refund never touches a promo redemption. A transferred ticket is refunded like any other:
+the refund belongs to the order's buyer and the ticket becomes void for its current holder.
 """
 
 from __future__ import annotations
 
 import uuid
-from collections import Counter
+from collections import Counter, defaultdict
 from typing import Any
 
 from psycopg import AsyncConnection
@@ -38,6 +43,7 @@ from app.errors import ApiError
 from app.http import format_timestamp
 from app.orders import ITEMS_OF_ORDER, ORDER_COLUMNS, order_json
 from app.orgs import forbidden, not_found
+from app.seats import free_seats
 from app.teams import TeamScope
 from app.waitlist import on_inventory_released
 from app.webhooks.events import ORDER_REFUNDED, record_event
@@ -76,17 +82,21 @@ _LOCK_TICKET_TYPES = (
     "SELECT id FROM ticket_types WHERE id = ANY(%s) ORDER BY id FOR NO KEY UPDATE"
 )
 _LOCK_TICKETS = "SELECT id, status FROM tickets WHERE id = ANY(%s) ORDER BY id FOR NO KEY UPDATE"
-_VOID = """
-UPDATE tickets SET status = 'void'
+# What an ordinary refund pays back per ticket (Addendum B: fees are kept). The one place.
+REFUND_OWED = "price_paid_cents + tax_cents"
+_VOID = f"""
+UPDATE tickets SET status = 'void', refunded_cents = {REFUND_OWED}
 WHERE id = ANY(%s) AND order_id = %s AND status = 'valid'
-RETURNING ticket_type_id, price_cents
+RETURNING ticket_type_id, refunded_cents, seat_id, tax_cents
 """
 _UNSELL = "UPDATE ticket_types SET sold = sold - %s WHERE id = %s"
 _LEFT_IN_ORDER = "SELECT count(*) FROM tickets WHERE order_id = %s AND status <> 'void'"
 _SET_ORDER_STATUS = f"UPDATE orders SET status = %s WHERE id = %s RETURNING {ORDER_COLUMNS}"
+# Contract R1.1: the entry carries the fee and tax parts paid back (an ordinary refund keeps
+# the fee: fee part 0, tax part = the voided tickets' tax_cents).
 _INSERT_LEDGER = (
-    "INSERT INTO ledger_entries (id, org_id, order_id, type, amount_cents) "
-    "VALUES (%s, %s, %s, 'refund', %s)"
+    "INSERT INTO ledger_entries (id, org_id, order_id, type, amount_cents, fee_cents, tax_cents) "
+    "VALUES (%s, %s, %s, 'refund', %s, 0, %s)"
 )
 _INSERT_REFUND = f"""
 INSERT INTO refunds (id, org_id, order_id, amount_cents, ticket_ids)
@@ -180,12 +190,20 @@ async def refund_tickets(
     if len(voided) != len(ticket_ids):
         # Impossible under the ticket row locks; never write a partial refund.
         raise RuntimeError("refund void count mismatch")
-    amount = sum(price for _tt, price in voided)
-    per_type = Counter(tt for tt, _price in voided)
+    amount = sum(owed for _tt, owed, _seat, _tax in voided)
+    tax_back = sum(tax for _tt, _owed, _seat, tax in voided)
+    per_type = Counter(tt for tt, _owed, _seat, _tax in voided)
+    seats_of: dict[str, list[str]] = defaultdict(list)
+    for tt, _owed, seat_id, _tax in voided:
+        if seat_id is not None:
+            seats_of[tt].append(seat_id)
     for tt in sorted(per_type):
         await conn.execute(_UNSELL, (per_type[tt], tt))
     for tt in sorted(per_type):
-        await on_inventory_released(conn, tt, per_type[tt])
+        seat_ids = sorted(seats_of[tt]) or None
+        if seat_ids:
+            await free_seats(conn, seat_ids)
+        await on_inventory_released(conn, tt, per_type[tt], seat_ids=seat_ids)
 
     cur = await conn.execute(_LEFT_IN_ORDER, (order_id,))
     (left,) = await cur.fetchone()
@@ -193,7 +211,7 @@ async def refund_tickets(
     cur = await conn.execute(_SET_ORDER_STATUS, (new_status, order_id))
     order_row = await cur.fetchone()
 
-    await conn.execute(_INSERT_LEDGER, (str(uuid.uuid4()), org_id, order_id, amount))
+    await conn.execute(_INSERT_LEDGER, (str(uuid.uuid4()), org_id, order_id, amount, tax_back))
     cur = await conn.execute(
         _INSERT_REFUND, (str(uuid.uuid4()), org_id, order_id, amount, ticket_ids)
     )

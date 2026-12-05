@@ -7,19 +7,27 @@ refund, waitlist join/leave, expiry) first takes that event row FOR SHARE, so by
 cascade holds its lock every in-flight release, promotion and payment has committed, and none
 can start until the cascade commits and they see `cancelled`.
 
-Lock order: event (caller) -> the event's orders in ascending id -> its ticket types in
-ascending id -> tickets (taken by the set-based UPDATE). Every write below is a fresh
+Lock order: event (caller) -> the event's orders in ascending id -> the promo codes of its
+pending orders in ascending id (`app.inventory.release_promo_redemptions`) -> its ticket types
+in ascending id -> tickets (taken by the set-based UPDATE).
+Seats have no lock of their own: the ticket-type locks cover them (contract B2). Every write below is a fresh
 set-based statement keyed by the event, run after all those locks are held, never derived
 from ids collected earlier (defence in depth against a promotion that slipped past):
 
+0. every `pending` order becomes `cancelled`, and their promo redemptions are released
+   through orders' `release_promo_redemptions` (rows deleted, `redemptions - n`) BEFORE any
+   ticket-type lock (contract R1.2); paid redemptions stay used;
 1. void every ticket of the event that is not void yet (checked-in and complimentary tickets
-   included), returning per order the summed `price_cents` of the tickets voided NOW;
+   included), adding to each ticket's `refunded_cents` what the cancel owes for it
+   (`CANCEL_OWED_*`, the ONE place: Addendum B, `price_paid_cents + fee_cents + tax_cents`
+   for a ticket voided now, 0 for a ticket refunded earlier), returning per order the sums;
 2. every `paid` / `partially_refunded` order becomes `refunded`;
-3. ONE `refund` ledger entry per such order whose tickets voided now had a price
-   (amount > 0); tickets refunded earlier add nothing;
-4. every `pending` order becomes `cancelled`;
-5. the event's ticket types get `sold = 0, held = 0` (every ticket is void and no order is
-   pending any more) WITHOUT calling the release hook: nobody is promoted;
+3. ONE `refund` ledger entry per order whose sum from step 1 is > 0, with its fee and tax
+   parts (contract R1.1);
+4. (pending orders: done in step 0);
+5. every seat of the event becomes `available`, and the event's ticket types get `sold = 0,
+   held = 0` (every ticket is void and no order is pending any more) WITHOUT calling the
+   release hook: nobody is promoted;
 6. the event's waitlist entries are deleted (under the ticket-type locks, so no later
    promotion can find one);
 7. the event becomes `cancelled`;
@@ -37,7 +45,8 @@ from typing import Any
 
 from psycopg import AsyncConnection
 
-from app.orders import ORDER_COLUMNS, order_json
+from app.inventory import release_promo_redemptions
+from app.orders import ITEM_SEATS_SQL, ORDER_COLUMNS, order_json
 from app.routes.events import EVENT_COLUMNS, event_json
 from app.webhooks.events import EVENT_CANCELLED, ORDER_REFUNDED, record_event
 
@@ -46,13 +55,32 @@ _LOCK_TYPES = (
     "SELECT count(*) FROM (SELECT id FROM ticket_types WHERE event_id = %s ORDER BY id "
     "FOR NO KEY UPDATE) t"
 )
-_VOID_ALL = """
-WITH voided AS (
-    UPDATE tickets SET status = 'void'
-    WHERE event_id = %s AND status <> 'void'
-    RETURNING order_id, price_cents
+# What an event cancel pays back per ticket, on top of what the ticket already got back (its
+# `refunded_cents`), split into price, fee and tax parts. THE ONE PLACE ("extra owed at
+# cancel"). Built default: a ticket voided now gets everything it cost, fees included; a ticket
+# refunded before the cancel (already void) gets nothing more, so its retained fee stays. The
+# alternative reading (return that retained fee too) is one line: CANCEL_OWED_FEE's
+# `ELSE 0` -> `ELSE fee_cents` (step 3 then writes that order's extra ledger entry; the tickets'
+# refunded_cents and the ledger stay equal). Tickets of no order (CSV import) owe nothing, so
+# the ticket side and the ledger side agree by construction.
+CANCEL_OWED_PRICE = "CASE WHEN status <> 'void' THEN price_paid_cents ELSE 0 END"
+CANCEL_OWED_FEE = "CASE WHEN status <> 'void' THEN fee_cents ELSE 0 END"
+CANCEL_OWED_TAX = "CASE WHEN status <> 'void' THEN tax_cents ELSE 0 END"
+_VOID_ALL = f"""
+WITH owed AS (
+    SELECT id, order_id,
+           CASE WHEN order_id IS NULL THEN 0 ELSE {CANCEL_OWED_PRICE} END AS price,
+           CASE WHEN order_id IS NULL THEN 0 ELSE {CANCEL_OWED_FEE} END AS fee,
+           CASE WHEN order_id IS NULL THEN 0 ELSE {CANCEL_OWED_TAX} END AS tax
+    FROM tickets WHERE event_id = %s
+), voided AS (
+    UPDATE tickets t
+    SET status = 'void', refunded_cents = t.refunded_cents + o.price + o.fee + o.tax
+    FROM owed o
+    WHERE t.id = o.id AND (t.status <> 'void' OR o.price + o.fee + o.tax > 0)
+    RETURNING o.order_id, o.price, o.fee, o.tax
 )
-SELECT order_id, sum(price_cents)::bigint FROM voided
+SELECT order_id, sum(price + fee + tax)::bigint, sum(fee)::bigint, sum(tax)::bigint FROM voided
 WHERE order_id IS NOT NULL
 GROUP BY order_id
 """
@@ -62,20 +90,28 @@ WHERE event_id = %s AND status IN ('paid', 'partially_refunded')
 RETURNING {ORDER_COLUMNS}
 """
 _LEDGER = """
-INSERT INTO ledger_entries (id, org_id, order_id, type, amount_cents)
-SELECT gen_random_uuid()::text, %s, x.order_id, 'refund', x.amount
-FROM unnest(%s::text[], %s::bigint[]) AS x(order_id, amount)
+INSERT INTO ledger_entries (id, org_id, order_id, type, amount_cents, fee_cents, tax_cents)
+SELECT gen_random_uuid()::text, %s, x.order_id, 'refund', x.amount, x.fee, x.tax
+FROM unnest(%s::text[], %s::bigint[], %s::bigint[], %s::bigint[]) AS x(order_id, amount, fee, tax)
 WHERE x.amount > 0
 """
-_CANCEL_PENDING = "UPDATE orders SET status = 'cancelled' WHERE event_id = %s AND status = 'pending'"
+_FREE_SEATS = """
+UPDATE seats SET status = 'available', order_id = NULL
+WHERE status <> 'available'
+  AND ticket_type_id IN (SELECT id FROM ticket_types WHERE event_id = %s)
+"""
+_CANCEL_PENDING = (
+    "UPDATE orders SET status = 'cancelled' WHERE event_id = %s AND status = 'pending' RETURNING id"
+)
 _RESET_COUNTERS = "UPDATE ticket_types SET sold = 0, held = 0 WHERE event_id = %s"
 _CLEAR_WAITLIST = """
 DELETE FROM waitlist_entries w USING ticket_types t
 WHERE w.ticket_type_id = t.id AND t.event_id = %s
 """
 _MARK_CANCELLED = f"UPDATE events SET status = 'cancelled' WHERE id = %s RETURNING {EVENT_COLUMNS}"
-_ITEMS_OF_ORDERS = """
-SELECT i.order_id, i.ticket_type_id, i.quantity, i.unit_price_cents
+_ITEMS_OF_ORDERS = f"""
+SELECT i.order_id, i.ticket_type_id, i.quantity, i.unit_price_cents, i.unit_discount_cents,
+       i.unit_fee_cents, i.unit_tax_cents, {ITEM_SEATS_SQL}
 FROM order_items i JOIN ticket_types t ON t.id = i.ticket_type_id
 WHERE i.order_id = ANY(%s)
 ORDER BY i.order_id, t.seq
@@ -87,19 +123,26 @@ async def cancel_event_cascade(conn: AsyncConnection, event_row: tuple) -> dict[
     event_id, org_id = event_row[0], event_row[1]  # EVENT_COLUMNS: id, org_id, ...
 
     await conn.execute(_LOCK_ORDERS, (event_id,))
+    cur = await conn.execute(_CANCEL_PENDING, (event_id,))
+    cancelled_ids = sorted(row[0] for row in await cur.fetchall())
+    if cancelled_ids:
+        await release_promo_redemptions(conn, cancelled_ids)  # promo rows, before the types
     await conn.execute(_LOCK_TYPES, (event_id,))
 
     cur = await conn.execute(_VOID_ALL, (event_id,))
-    voided_now = {order_id: amount for order_id, amount in await cur.fetchall()}
+    owed = {order_id: (amount, fee, tax) for order_id, amount, fee, tax in await cur.fetchall()}
 
     cur = await conn.execute(_REFUND_PAID, (event_id,))
     refunded_rows = await cur.fetchall()
     refunded_ids = [row[0] for row in refunded_rows]
-    amounts = [voided_now.get(order_id, 0) for order_id in refunded_ids]
-    if refunded_ids:
-        await conn.execute(_LEDGER, (org_id, refunded_ids, amounts))
+    owed_ids = sorted(owed)
+    if owed_ids:
+        await conn.execute(_LEDGER, (
+            org_id, owed_ids, [owed[o][0] for o in owed_ids], [owed[o][1] for o in owed_ids],
+            [owed[o][2] for o in owed_ids],
+        ))
 
-    await conn.execute(_CANCEL_PENDING, (event_id,))
+    await conn.execute(_FREE_SEATS, (event_id,))
     await conn.execute(_RESET_COUNTERS, (event_id,))
     await conn.execute(_CLEAR_WAITLIST, (event_id,))
     cur = await conn.execute(_MARK_CANCELLED, (event_id,))
@@ -108,8 +151,8 @@ async def cancel_event_cascade(conn: AsyncConnection, event_row: tuple) -> dict[
     if refunded_ids:
         cur = await conn.execute(_ITEMS_OF_ORDERS, (refunded_ids,))
         items: dict[str, list[tuple]] = defaultdict(list)
-        for order_id, tt, qty, price in await cur.fetchall():
-            items[order_id].append((tt, qty, price))
+        for order_id, *item in await cur.fetchall():
+            items[order_id].append(tuple(item))
         for row in refunded_rows:
             await record_event(
                 conn, org_id=org_id, event_type=ORDER_REFUNDED,

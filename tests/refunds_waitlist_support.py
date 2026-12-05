@@ -108,10 +108,11 @@ def _db_pay(order_id: str) -> None:
         "UPDATE orders SET status = 'paid', paid_at = now(), expires_at = NULL, card_last4 = '4242' "
         f"WHERE id = '{o}' AND status = 'pending'; "
         "INSERT INTO tickets (id, order_id, event_id, ticket_type_id, holder_email, holder_email_key, "
-        "holder_name, code, price_cents) "
+        "holder_name, code, price_cents, price_paid_cents, fee_cents, tax_cents) "
         "SELECT gen_random_uuid()::text, o.id, o.event_id, i.ticket_type_id, u.email, lower(u.email), "
         "u.name, replace(gen_random_uuid()::text, '-', '') || replace(gen_random_uuid()::text, '-', ''), "
-        "i.unit_price_cents FROM orders o JOIN order_items i ON i.order_id = o.id "
+        "i.unit_price_cents, i.unit_price_cents - i.unit_discount_cents, i.unit_fee_cents, i.unit_tax_cents "
+        "FROM orders o JOIN order_items i ON i.order_id = o.id "
         f"JOIN users u ON u.id = o.user_id CROSS JOIN LATERAL generate_series(1, i.quantity) WHERE o.id = '{o}'; "
         "INSERT INTO ledger_entries (id, org_id, order_id, type, amount_cents) "
         "SELECT gen_random_uuid()::text, e.org_id, o.id, 'payment', o.total_cents "
@@ -294,3 +295,23 @@ def team_event(api, shop: Shop, team_id: str | None, quantity: int = 10, price: 
     reply = api.send(Request("POST", f"/api/orgs/{shop.org_id}/events/{event_id}/publish", headers=shop.owner.auth()))
     assert reply.status == 200
     return event_id, tt
+
+
+# --- Addendum B: durable refunded_cents ------------------------------------------------------
+
+
+def assert_refunds_match_ledger(org_id: str) -> int:
+    """sum(tickets.refunded_cents over void tickets) == sum(refund ledger entries), for one org.
+
+    Returns the common total. Both sides are read in ONE statement (one snapshot).
+    """
+    o = checked(org_id)
+    out = psql(
+        "SELECT (SELECT coalesce(sum(t.refunded_cents), 0) FROM tickets t JOIN events e "
+        f"ON e.id = t.event_id WHERE e.org_id = '{o}' AND t.status = 'void'), "
+        "(SELECT coalesce(sum(amount_cents), 0) FROM ledger_entries "
+        f"WHERE org_id = '{o}' AND type = 'refund')"
+    )
+    tickets, entries = (int(x) for x in out.split("|"))
+    assert tickets == entries, (tickets, entries)
+    return tickets

@@ -28,6 +28,15 @@ _ITEMS_FOR_RELEASE = (
 
 _MARK_EXPIRED = "UPDATE orders SET status = 'expired' WHERE id = %s AND status = 'pending'"
 
+_MARK_EXPIRED_MANY = "UPDATE orders SET status = 'expired' WHERE id = ANY(%s) AND status = 'pending'"
+
+_ITEMS_FOR_RELEASE_MANY = """
+SELECT ticket_type_id, sum(quantity)::int FROM order_items
+WHERE order_id = ANY(%s)
+GROUP BY ticket_type_id
+ORDER BY ticket_type_id
+"""
+
 
 async def release_inventory(conn: AsyncConnection, ticket_type_id: str, units: int) -> None:
     """Give `units` held units of a ticket type back. Caller holds the order row lock."""
@@ -59,6 +68,13 @@ async def expire_due_orders(
     else:
         cur = await conn.execute(_DUE.format(scope="AND event_id = %s"), (event_id, limit))
     due = [row[0] for row in await cur.fetchall()]
-    for order_id in due:
-        await expire_order(conn, order_id)
+    if not due:
+        return 0
+    # One release per ticket type across the whole batch, in ascending id: releasing order
+    # by order would lock types out of global order (order 1 holds B, order 2 holds A) and
+    # could deadlock with a create-order that locks A then B.
+    await conn.execute(_MARK_EXPIRED_MANY, (due,))
+    cur = await conn.execute(_ITEMS_FOR_RELEASE_MANY, (due,))
+    for ticket_type_id, units in await cur.fetchall():
+        await release_inventory(conn, ticket_type_id, units)
     return len(due)

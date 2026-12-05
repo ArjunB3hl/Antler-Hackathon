@@ -493,3 +493,88 @@ def test_sales_closed_comes_before_sold_out(local_api, shop):
     over = shop.ticket_type(1, sales_end="2020-01-01T00:00:00Z")
     publish(local_api, shop.owner, shop.org_id, shop.event_id)
     assert_error(order(local_api, register(local_api), shop.event_id, [line(over, 2)]), 409, "sales_closed")
+
+
+# --- expired holds (database-assisted: the hold time is 10 minutes) ------------------------------
+
+
+def expire_now(db_sql, order_id: str) -> None:
+    db_sql(f"UPDATE orders SET expires_at = now() - interval '1 second' WHERE id = '{checked(order_id)}'")
+
+
+def test_db_assisted_an_expired_hold_is_released_before_the_next_order(local_api, shop, db_sql):
+    (tt,) = published(shop, 1)
+    first, second = register(local_api), register(local_api)
+    held = order(local_api, first, shop.event_id, [line(tt)])
+    assert held.status == 201 and shop.remaining(tt) == 0
+    order_id = held.json()["order"]["id"]
+    expire_now(db_sql, order_id)
+    # The expired hold no longer counts: the next buyer gets the unit, not sold_out.
+    assert order(local_api, second, shop.event_id, [line(tt)]).status == 201
+    assert shop.remaining(tt) == 0
+    seen = local_api.send(Request("GET", f"/api/orders/{order_id}", headers=first.auth()))
+    assert seen.json()["order"]["status"] == "expired"
+    assert db_sql(f"SELECT sold || ',' || held FROM ticket_types WHERE id = '{checked(tt)}'") == "0,1"
+
+
+def test_db_assisted_sweeping_crossed_holds_during_opposite_order_creates_never_5xx(
+    local_api, shop, send_together, db_sql
+):
+    tt_a, tt_b = published(shop, 500, 500)
+    x, y, z = register(local_api), register(local_api), register(local_api)
+    for _ in range(10):
+        # Two pending orders whose holds cross (one on B only, one on A only), both overdue.
+        for tt in (tt_b, tt_a):
+            expire_now(db_sql, order(local_api, z, shop.event_id, [line(tt)]).json()["order"]["id"])
+        left, right = send_together(
+            Request("POST", f"/api/events/{shop.event_id}/orders",
+                    {"items": [line(tt_a), line(tt_b)]}, x.auth(uuid.uuid4().hex)),
+            Request("POST", f"/api/events/{shop.event_id}/orders",
+                    {"items": [line(tt_b), line(tt_a)]}, y.auth(uuid.uuid4().hex)),
+        )
+        assert (left.status, right.status) == (201, 201)
+    assert shop.remaining(tt_a) == 480 and shop.remaining(tt_b) == 480
+    event = checked(shop.event_id)
+    assert db_sql(
+        f"SELECT count(*) FROM orders WHERE event_id = '{event}' AND status = 'pending' AND user_id = '{checked(z.id)}'"
+    ) == "0"
+
+
+# --- zero-total orders --------------------------------------------------------------------------
+
+
+TICKET_KEYS = {
+    "id", "order_id", "event_id", "ticket_type_id", "holder_email", "holder_name", "code",
+    "status", "price_cents", "checked_in_at", "created_at",
+}
+
+
+def test_a_free_order_is_paid_at_once_with_one_ticket_per_unit(local_api, shop):
+    (tt,) = published(shop, 5, price=0)
+    buyer = register(local_api)
+    reply = order(local_api, buyer, shop.event_id, [line(tt, 2)])
+    assert reply.status == 201
+    data = reply.json()
+    o = data["order"]
+    assert o["status"] == "paid" and o["total_cents"] == 0
+    assert o["expires_at"] is None and o["paid_at"] is not None and o["card_last4"] is None
+    tickets = data["tickets"]
+    assert len(tickets) == 2
+    for t in tickets:
+        assert set(t) == TICKET_KEYS
+        assert t["order_id"] == o["id"] and t["event_id"] == shop.event_id
+        assert t["ticket_type_id"] == tt and t["status"] == "valid" and t["price_cents"] == 0
+        assert t["holder_email"] == buyer.email and t["holder_name"] == "Buyer"
+        assert t["checked_in_at"] is None
+    assert len({t["code"] for t in tickets}) == 2
+    assert shop.remaining(tt) == 3
+
+
+def test_db_assisted_a_free_order_sells_without_a_hold_or_ledger_entry(local_api, shop, db_sql):
+    (tt,) = published(shop, 5, price=0)
+    reply = order(local_api, register(local_api), shop.event_id, [line(tt, 3)])
+    assert reply.status == 201
+    order_id = checked(reply.json()["order"]["id"])
+    assert db_sql(f"SELECT sold || ',' || held FROM ticket_types WHERE id = '{checked(tt)}'") == "3,0"
+    assert db_sql(f"SELECT count(*) FROM ledger_entries WHERE order_id = '{order_id}'") == "0"
+    assert db_sql(f"SELECT count(*) FROM tickets WHERE order_id = '{order_id}'") == "3"

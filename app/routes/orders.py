@@ -6,7 +6,8 @@ Create-order handler order (this is the spec's precedence 401, 404, 400, 409):
 3. replay: a stored record for (caller, key) with the same fingerprint is returned verbatim;
 4. the event must exist and be published (404);
 5. raise the held 400;
-6. expire this event's overdue holds (own short transaction), then ONE transaction:
+6. expire this event's overdue holds (own short transaction), then ONE transaction (both
+   rerun from the start if Postgres aborts them as a deadlock victim, app/txretry.py):
    a. advisory lock on (caller, key); re-check the record (replay, or remember a conflict);
    b. event row FOR SHARE (cancel and edits take FOR NO KEY UPDATE), still published or 404;
    c. the requested ticket-type rows FOR NO KEY UPDATE in ascending id, one statement:
@@ -33,6 +34,7 @@ from app.auth import authenticate
 from app.errors import ApiError
 from app.http import StrictBody, read_json_object
 from app.identity import email_key
+from app.txretry import with_deadlock_retry
 from app.inventory import expire_due_orders
 from app.orders import ORDER_COLUMNS, issue_tickets, order_with_tickets
 from app.orgs import ANY_ROLE, not_found, require_member
@@ -98,6 +100,91 @@ FROM orders o WHERE id = %s
 """
 
 
+async def _place(
+    conn, user, key: str, event_id: str, canonical_lines: dict[str, int],
+    request_fingerprint: bytes, hold_seconds: int,
+) -> Response:
+    """Step 6 as one transaction on `conn`; returns the 201 (or a replay)."""
+    async with conn.transaction():
+        # a. Serialize requests with this key; re-check under the lock.
+        await idempotency.lock(conn, user["id"], key)
+        stored = await idempotency.lookup(conn, user["id"], key)
+        conflict = False
+        if stored is not None:
+            if stored.fingerprint == request_fingerprint:
+                return stored.response()
+            conflict = True
+
+        # b. The event, shared with other orders, exclusive against cancel and edits.
+        cur = await conn.execute(_LOCK_EVENT_SHARE, (event_id,))
+        event = await cur.fetchone()
+        if event is None:
+            raise not_found()
+        _org_id, starts_at = event
+
+        # c. The ticket-type rows, ascending id, one statement.
+        ids = sorted(canonical_lines)
+        cur = await conn.execute(_LOCK_TICKET_TYPES, (event_id, ids))
+        rows = await cur.fetchall()
+        if len(rows) != len(ids):
+            raise ApiError(400, "validation_error", "A ticket type does not belong to this event")
+        for tt_id, _price, max_per_order, *_ in rows:
+            if canonical_lines[tt_id] > max_per_order:
+                raise ApiError(
+                    400, "max_per_order_exceeded",
+                    "The quantity for a ticket type exceeds its max_per_order",
+                )
+
+        # d. The 409s, in order.
+        if conflict:
+            raise idempotency.conflict()
+        cur = await conn.execute("SELECT clock_timestamp()")
+        (now,) = await cur.fetchone()
+        for _tt, _price, _max, sales_start, sales_end, _remaining in rows:
+            if (
+                now >= starts_at
+                or (sales_start is not None and now < sales_start)
+                or (sales_end is not None and now >= sales_end)
+            ):
+                raise _sales_closed()
+        for tt_id, _price, _max, _start, _end, remaining in rows:
+            if remaining < canonical_lines[tt_id]:
+                raise _sold_out()
+
+        # e. Writes.
+        items = [(tt_id, canonical_lines[tt_id], price) for tt_id, price, *_ in rows]
+        total = sum(qty * price for _tt, qty, price in items)
+        free = total == 0
+        for tt_id, qty, _price in items:
+            await conn.execute(_SELL if free else _HOLD, (qty, tt_id))
+        order_id = str(uuid.uuid4())
+        cur = await conn.execute(
+            _INSERT_ORDER,
+            (
+                order_id, user["id"], event_id,
+                "paid" if free else "pending",
+                total,
+                None if free else now + timedelta(seconds=hold_seconds),
+                now if free else None,
+            ),
+        )
+        order_row = await cur.fetchone()
+        for tt_id, qty, price in items:
+            await conn.execute(_INSERT_ITEM, (order_id, tt_id, qty, price))
+        if free:
+            # A zero total is paid at once: tickets now, no ledger entry.
+            await issue_tickets(
+                conn, order_id, event_id, items,
+                holder_email=user["email"], holder_email_key=email_key(user["email"]),
+                holder_name=user["name"],
+            )
+        payload = await order_with_tickets(conn, order_row)
+        text = JSONResponse(payload).body.decode("utf-8")
+        await idempotency.store(conn, user["id"], key, request_fingerprint, 201, text, order_id)
+
+    return Response(text.encode("utf-8"), 201, media_type="application/json")
+
+
 async def create_order(request: Request) -> Response:
     user = await authenticate(request)
     event_id = request.path_params["event_id"]
@@ -150,89 +237,18 @@ async def create_order(request: Request) -> Response:
         raise ApiError(400, "validation_error", "A ticket type does not belong to this event")
 
     # 6. Scoped expiry, so an already expired hold never causes a false sold_out.
-    async with pool.connection() as conn:
+    async def expire(conn) -> None:
         async with conn.transaction():
             await expire_due_orders(conn, event_id=event_id)
 
-    async with pool.connection() as conn:
-        async with conn.transaction():
-            # a. Serialize requests with this key; re-check under the lock.
-            await idempotency.lock(conn, user["id"], key)
-            stored = await idempotency.lookup(conn, user["id"], key)
-            conflict = False
-            if stored is not None:
-                if stored.fingerprint == request_fingerprint:
-                    return stored.response()
-                conflict = True
+    await with_deadlock_retry(pool, expire)
 
-            # b. The event, shared with other orders, exclusive against cancel and edits.
-            cur = await conn.execute(_LOCK_EVENT_SHARE, (event_id,))
-            event = await cur.fetchone()
-            if event is None:
-                raise not_found()
-            org_id, starts_at = event
-
-            # c. The ticket-type rows, ascending id, one statement.
-            ids = sorted(canonical_lines)
-            cur = await conn.execute(_LOCK_TICKET_TYPES, (event_id, ids))
-            rows = await cur.fetchall()
-            if len(rows) != len(ids):
-                raise ApiError(400, "validation_error", "A ticket type does not belong to this event")
-            for tt_id, _price, max_per_order, *_ in rows:
-                if canonical_lines[tt_id] > max_per_order:
-                    raise ApiError(
-                        400, "max_per_order_exceeded",
-                        "The quantity for a ticket type exceeds its max_per_order",
-                    )
-
-            # d. The 409s, in order.
-            if conflict:
-                raise idempotency.conflict()
-            cur = await conn.execute("SELECT clock_timestamp()")
-            (now,) = await cur.fetchone()
-            for _tt, _price, _max, sales_start, sales_end, _remaining in rows:
-                if (
-                    now >= starts_at
-                    or (sales_start is not None and now < sales_start)
-                    or (sales_end is not None and now >= sales_end)
-                ):
-                    raise _sales_closed()
-            for tt_id, _price, _max, _start, _end, remaining in rows:
-                if remaining < canonical_lines[tt_id]:
-                    raise _sold_out()
-
-            # e. Writes.
-            items = [(tt_id, canonical_lines[tt_id], price) for tt_id, price, *_ in rows]
-            total = sum(qty * price for _tt, qty, price in items)
-            free = total == 0
-            for tt_id, qty, _price in items:
-                await conn.execute(_SELL if free else _HOLD, (qty, tt_id))
-            order_id = str(uuid.uuid4())
-            cur = await conn.execute(
-                _INSERT_ORDER,
-                (
-                    order_id, user["id"], event_id,
-                    "paid" if free else "pending",
-                    total,
-                    None if free else now + timedelta(seconds=hold_seconds),
-                    now if free else None,
-                ),
-            )
-            order_row = await cur.fetchone()
-            for tt_id, qty, price in items:
-                await conn.execute(_INSERT_ITEM, (order_id, tt_id, qty, price))
-            if free:
-                # A zero total is paid at once: tickets now, no ledger entry.
-                await issue_tickets(
-                    conn, order_id, event_id, items,
-                    holder_email=user["email"], holder_email_key=email_key(user["email"]),
-                    holder_name=user["name"],
-                )
-            payload = await order_with_tickets(conn, order_row)
-            text = JSONResponse(payload).body.decode("utf-8")
-            await idempotency.store(conn, user["id"], key, request_fingerprint, 201, text, order_id)
-
-    return Response(text.encode("utf-8"), 201, media_type="application/json")
+    return await with_deadlock_retry(
+        pool,
+        lambda conn: _place(
+            conn, user, key, event_id, canonical_lines, request_fingerprint, hold_seconds
+        ),
+    )
 
 
 async def get_order(request: Request) -> JSONResponse:

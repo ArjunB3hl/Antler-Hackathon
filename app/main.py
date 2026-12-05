@@ -54,12 +54,15 @@ async def lifespan(app: Starlette) -> AsyncIterator[None]:
         yield
     finally:
         # Stop this worker's background tasks before closing the pool they use.
-        for task in (app.state.webhook_worker, app.state.expiry_sweep):
-            task.cancel()
-        for task in (app.state.webhook_worker, app.state.expiry_sweep):
-            with contextlib.suppress(asyncio.CancelledError):
-                await task
-        await pool.close()
+        # gather(return_exceptions=True) waits for both even if one already died
+        # with another exception, and the pool closes whatever happens.
+        tasks = (app.state.webhook_worker, app.state.expiry_sweep)
+        try:
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+        finally:
+            await pool.close()
 
 
 class SecurityHeaders:

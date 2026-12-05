@@ -18,8 +18,8 @@ from starlette.responses import JSONResponse
 
 from app.auth import authenticate
 from app.identity import email_key
-from app.orders import ORDER_COLUMNS, TICKET_COLUMNS, order_json, ticket_json
-from app.orgs import ANY_ROLE, require_member
+from app.order_scope import ORG_ORDERS_COVERED, org_list_scope
+from app.orders import ORDER_COLUMNS, ORDER_COLUMNS_O, TICKET_COLUMNS, order_json, ticket_json
 from app.pagination import finish_page, read_page
 
 _READ_ONLY_SNAPSHOT = "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY"
@@ -30,10 +30,12 @@ WHERE user_id = %s AND seq > %s
 ORDER BY seq
 LIMIT %s
 """
+# Addendum A: only orders of events the caller covers, filtered here, before cursor and
+# limit (one event per order, so no row can repeat however the caller's teams overlap).
 _ORG_ORDERS = f"""
-SELECT {ORDER_COLUMNS}, seq FROM orders
-WHERE event_id IN (SELECT id FROM events WHERE org_id = %s) AND seq > %s
-ORDER BY seq
+SELECT {ORDER_COLUMNS_O}, o.seq FROM orders o JOIN events e ON e.id = o.event_id
+WHERE e.org_id = %s AND {ORG_ORDERS_COVERED} AND o.seq > %s
+ORDER BY o.seq
 LIMIT %s
 """
 _ITEMS_OF_ORDERS = """
@@ -87,9 +89,12 @@ async def org_orders(request: Request) -> JSONResponse:
     async with request.app.state.pool.connection() as conn:
         async with conn.transaction():
             await conn.execute(_READ_ONLY_SNAPSHOT)
-            await require_member(conn, org_id, user, ANY_ROLE)  # owner or staff; else 404
+            # Owner or staff, else 404; staff visibility even for orders the caller bought.
+            team_scope = await org_list_scope(conn, org_id, user)
             page = read_page(request, scope)
-            cur = await conn.execute(_ORG_ORDERS, (org_id, page.after, page.limit + 1))
+            cur = await conn.execute(
+                _ORG_ORDERS, (org_id, *team_scope.cover_filter(), page.after, page.limit + 1)
+            )
             rows, items = await _orders_page(conn, await cur.fetchall())
     body = finish_page(request, scope, page, rows, lambda row: row[-1], _order_item_json(items))
     return JSONResponse(body)

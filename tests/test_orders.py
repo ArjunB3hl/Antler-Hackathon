@@ -443,9 +443,11 @@ def test_a_free_order_is_paid_at_once_with_one_ticket_per_unit(local_api, shop):
         assert set(t) == TICKET_KEYS
         assert t["order_id"] == o["id"] and t["event_id"] == shop.event_id
         assert t["ticket_type_id"] == tt and t["status"] == "valid" and t["price_cents"] == 0
-        assert t["holder_email"] == buyer.email and t["holder_name"] == "Buyer"
+        holder_ok = t["holder_email"] == buyer.email and t["holder_name"] == "Buyer"
+        assert holder_ok  # a bare boolean: a failure never prints an email
         assert t["checked_in_at"] is None
-    assert len({t["code"] for t in tickets}) == 2
+    distinct_codes = len({t["code"] for t in tickets})
+    assert distinct_codes == 2  # counted first: a failure never prints a ticket code
     assert shop.remaining(tt) == 3
 
 

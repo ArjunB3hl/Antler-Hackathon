@@ -72,12 +72,16 @@ def test_success_card_pays_issues_one_ticket_per_unit(local_api, shop):
         assert set(t) == TICKET_KEYS
         assert t["order_id"] == o["id"] and t["event_id"] == shop.event_id
         assert t["status"] == "valid" and t["price_cents"] == 1500 and t["checked_in_at"] is None
-        assert t["holder_email"] == buyer.email and t["holder_name"] == "Buyer"
-        assert len(t["code"]) >= 32
-    assert len({t["code"] for t in tickets}) == 3
+        holder_ok = t["holder_email"] == buyer.email and t["holder_name"] == "Buyer"
+        assert holder_ok  # a bare boolean: a failure never prints an email
+        long_code = len(t["code"]) >= 32
+        assert long_code  # a bare boolean: a failure never prints a ticket code
+    distinct_codes = len({t["code"] for t in tickets})
+    assert distinct_codes == 3
     # Units move from held to sold: remaining is unchanged by paying.
     assert shop.remaining(tt_a) == 8 and shop.remaining(tt_b) == 9
-    assert get_order(local_api, buyer, o["id"]) == data
+    same_as_get = get_order(local_api, buyer, o["id"]) == data
+    assert same_as_get  # a bare boolean: a failure never prints ticket codes
 
 
 def test_db_assisted_payment_writes_one_ledger_entry_for_the_total(local_api, shop, db_sql):

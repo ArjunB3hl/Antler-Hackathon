@@ -629,3 +629,13 @@ def test_db_assisted_removed_member_gets_404_on_list_and_export(local_api, ev, m
            f"AND user_id = '{checked_id(staff.id)}'")
     assert_error_body(*sb(list_page(local_api, ev, user=staff)), 404, "not_found")
     assert_error_body(*sb(get(f"{ev.base}/attendees.csv", staff)), 404, "not_found")
+
+
+def test_export_neutralizes_a_formula_behind_leading_whitespace_or_a_bom(local_api, ev):
+    publish(local_api, ev.owner, ev.org_id, ev.event_id)
+    buyer = register(local_api, name=" =1+1")  # registration keeps the name as typed
+    buy_free(local_api, buyer, ev.event_id, ev.tt["id"])
+    data = "email,name,ticket_type\nbom@example.test,﻿=1+1,GA\n".encode()
+    assert do_import(ev, data).json() == {"imported": 1, "errors": []}
+    names = sorted(r["name"] for r in parse_export(get(f"{ev.base}/attendees.csv", ev.owner)))
+    assert names == sorted(["' =1+1", "'﻿=1+1"])

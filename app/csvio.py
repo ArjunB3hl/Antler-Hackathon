@@ -8,14 +8,17 @@ Cells are trimmed of surrounding whitespace, then checked with the registration 
 for email and name. Reasons are fixed text and never repeat a submitted value.
 
 Export (`export_csv`): the csv module quotes commas, quotes and newlines; any cell
-whose first character is `=`, `+`, `-`, `@`, tab or carriage return is prefixed with
-a single quote so Excel and Google Sheets show it as text, never run it as a formula.
+whose first character is `=`, `+`, `-`, `@`, tab, carriage return or line feed, or that
+starts with one of those once leading whitespace and Unicode format (Cf) characters
+such as a BOM are skipped, is prefixed with a single quote so Excel and Google Sheets
+show it as text, never run it as a formula.
 """
 
 from __future__ import annotations
 
 import csv
 import io
+import unicodedata
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 
@@ -27,7 +30,7 @@ MAX_IMPORT_ROWS = 1_000
 IMPORT_COLUMNS = ("email", "name", "ticket_type")
 EXPORT_COLUMNS = ("ticket_id", "email", "name", "ticket_type", "seat", "status", "checked_in_at")
 
-_FORMULA_STARTS = ("=", "+", "-", "@", "\t", "\r")
+_FORMULA_STARTS = ("=", "+", "-", "@", "\t", "\r", "\n")
 
 # The csv module refuses fields over 128 KiB by default. A file is at most 1 MiB, so a
 # single over-long cell is a row error (bad name, unknown ticket type), not a broken file.
@@ -115,9 +118,17 @@ def parse_import(data: bytes) -> ParsedImport:
 
 def safe_cell(value: str) -> str:
     """Neutralize a cell a spreadsheet would read as a formula."""
-    if value.startswith(_FORMULA_STARTS):
+    if value.startswith(_FORMULA_STARTS) or _skip_padding(value).startswith(_FORMULA_STARTS):
         return "'" + value
     return value
+
+
+def _skip_padding(value: str) -> str:
+    """The value without leading whitespace (NBSP included) and format characters (BOM)."""
+    for i, ch in enumerate(value):
+        if not (ch.isspace() or unicodedata.category(ch) == "Cf"):
+            return value[i:]
+    return ""
 
 
 def export_csv(rows: Iterable[Iterable[str]]) -> str:

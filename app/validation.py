@@ -4,6 +4,7 @@ that never repeats the submitted value (see app.http._describe)."""
 from __future__ import annotations
 
 import re
+import unicodedata
 from typing import Annotated
 
 from pydantic import AfterValidator
@@ -82,13 +83,64 @@ MaxPerOrder = Annotated[int, AfterValidator(_range(1, 1_000))]
 FeeCents = Annotated[int, AfterValidator(_range(0, 100_000_000))]
 TaxRateBps = Annotated[int, AfterValidator(_range(0, 2_500))]
 
-_SEAT_LABEL = re.compile(r"[A-Za-z0-9-]{1,10}")
+# Addendum B promo codes and seat labels (decided by Arjun 2026-12-05, DECISIONS.md): the
+# submitted text is normalized to Unicode NFC, then must be Unicode letters, ASCII digits 0-9
+# and hyphens only (no space, underscore, dot, combining mark left after NFC, control, emoji),
+# with its length counted in characters of the NFC text. ONE definition, used by the
+# management routes and by checkout, so the two can never disagree. Case mapping is done
+# here in Python, never in SQL (the database collation may not map non-ASCII letters).
+_ASCII_TOKEN = re.compile(r"[A-Za-z0-9-]*")
+_DIGITS_AND_HYPHEN = frozenset("0123456789-")
+
+
+def _token(value: object, low: int, high: int) -> str | None:
+    """The NFC text if it satisfies the character rule and length, else None."""
+    if not isinstance(value, str):
+        return None
+    if value.isascii():  # fast path: the pre-Unicode rule, unchanged for ASCII input
+        return value if low <= len(value) <= high and _ASCII_TOKEN.fullmatch(value) else None
+    text = unicodedata.normalize("NFC", value)
+    if not low <= len(text) <= high:
+        return None
+    if all(ch in _DIGITS_AND_HYPHEN or ch.isalpha() for ch in text):
+        return text
+    return None
+
+
+def canonical_promo_code(value: object) -> str | None:
+    """The stored / looked-up form of a promo code: str.upper() of the validated NFC text
+    (café-10 -> CAFÉ-10), or None when the text is not a valid code. Validation is on the NFC
+    text before case mapping; the mapped result is never re-validated."""
+    text = _token(value, 4, 32)
+    return text.upper() if text is not None else None
+
+
+def seat_label_text(value: object) -> str | None:
+    """A seat label as stored and returned (the NFC text, case kept), or None if invalid."""
+    return _token(value, 1, 10)
+
+
+def seat_label_key(label: str) -> str:
+    """How a seat label is matched (the stored `label_key`): casefold of the NFC text. For
+    ASCII this equals the former lower(), so existing rows and fingerprints are unchanged."""
+    if label.isascii():
+        return label.lower()
+    return unicodedata.normalize("NFC", label).casefold()
 
 
 def _check_seat_label(value: str) -> str:
-    if _SEAT_LABEL.fullmatch(value) is None:
+    text = seat_label_text(value)
+    if text is None:
         raise ValueError("must be 1 to 10 letters, digits or hyphens")
-    return value
+    return text
+
+
+def _check_promo_code(value: str) -> str:
+    """Management routes: the NFC text (the handler stores canonical_promo_code of it)."""
+    if canonical_promo_code(value) is None:
+        raise ValueError("must be 4 to 32 letters, digits or hyphens")
+    return value if value.isascii() else unicodedata.normalize("NFC", value)
 
 
 SeatLabel = Annotated[str, AfterValidator(_check_seat_label)]
+PromoCodeText = Annotated[str, AfterValidator(_check_promo_code)]

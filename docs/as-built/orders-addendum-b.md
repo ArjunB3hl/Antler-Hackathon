@@ -27,6 +27,11 @@ anything, after the event check, and again under the key lock) -> 404 event -> 4
 `idempotency_conflict` -> 409 `sales_closed` -> 409 `sold_out` / `seat_unavailable` -> 409
 `promo_code_already_used` -> 409 `promo_code_exhausted`. Every check runs before any write.
 
+- Codes and labels (Arjun, 2026-12-05): one rule in `app.validation`, shared with the
+  management routes: NFC first, then Unicode letters, ASCII digits and hyphens, length in NFC
+  characters. `canonical_promo_code` = `str.upper()` of the valid NFC text (café-10 -> CAFÉ-10),
+  else None, and only that value is ever bound (a NUL code is 400 `invalid_promo_code`, never a
+  500); `seat_label_key` = casefold of the NFC label (ASCII: lower(), so old keys are unchanged).
 - Seat lists of one seated type merge by label key (case-insensitive); a repeat after merging,
   or a line with neither or both of `quantity` / `seats`, is a held 400 that can never replay.
 - Fingerprint: lines merged per type and sorted, seat keys lower-cased and sorted, promo
@@ -74,4 +79,6 @@ the same scoped entries as `gross_cents` and `refunded_cents`.
 
 `tests/test_pricing_unit.py`, `tests/test_orders_addendum_b.py` (prices, races, release, the
 two review regressions, legacy fingerprint), `tests/test_orders_addendum_b_views.py` (views
-after a transfer, ledger identities after a refund and an event cancel, plain-order lifecycle).
+after a transfer, ledger identities after a refund and an event cancel, plain-order lifecycle),
+`tests/test_orders_checkout_hardening.py` (NUL codes, 100,000-label lines),
+`tests/test_addendum_b_unicode_and_offsets.py` (Unicode codes and labels, promo offsets).

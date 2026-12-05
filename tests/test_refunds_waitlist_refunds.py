@@ -182,7 +182,7 @@ def test_checked_in_ticket_is_409_and_nothing_refunded(local_api, setup):
     assert reply.json()["order"]["status"] == "partially_refunded"
 
 
-def test_pending_and_cancelled_orders_are_invalid_order_state(local_api):
+def test_pending_order_refund_is_400_because_it_has_no_tickets(local_api):
     shop = new_shop(local_api)
     tt = shop.ticket_type(5, price=100)
     shop.publish()

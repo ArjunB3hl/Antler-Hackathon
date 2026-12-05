@@ -12,12 +12,18 @@ import math
 from datetime import datetime, timezone
 from typing import TypeVar
 
+import anyio
 from pydantic import BaseModel, ConfigDict, ValidationError
 from starlette.requests import ClientDisconnect, Request
 
 from app.errors import ApiError
 
 MAX_JSON_BODY_BYTES = 1_048_576
+# Bounds for reading and discarding the rest of an oversized body before answering.
+# Many clients (requests, httpx, urllib) write the whole body before reading the
+# reply; if the server answers early and closes, they see a reset, not the 413.
+MAX_DRAIN_BYTES = 16 * 1_048_576
+MAX_DRAIN_SECONDS = 5.0
 
 
 class StrictBody(BaseModel):
@@ -49,20 +55,58 @@ def _finite_float(text: str) -> float:
     return value
 
 
-async def _read_capped_body(request: Request) -> bytes:
+async def discard_body(request: Request, already_received: int = 0) -> None:
+    """Read and drop the rest of the request body so the client can finish writing.
+
+    Call it before answering a request whose body is rejected unread (too large,
+    for example). Memory stays flat: chunks are counted, never kept. It stops after
+    MAX_DRAIN_BYTES in total or MAX_DRAIN_SECONDS, whichever comes first; past that
+    the client may see the connection close, which is acceptable for abusive sizes.
+    A client that disconnects simply ends the drain.
+    """
+    received = already_received
+    if received >= MAX_DRAIN_BYTES:
+        return
+    try:
+        with anyio.move_on_after(MAX_DRAIN_SECONDS):
+            async for chunk in request.stream():
+                received += len(chunk)
+                if received >= MAX_DRAIN_BYTES:
+                    return
+    except ClientDisconnect:
+        return
+    except RuntimeError:
+        # Starlette raises "Stream consumed" when the body has already been read to
+        # its end: there is nothing left to discard.
+        return
+
+
+def _declared_length(request: Request) -> int | None:
     declared = request.headers.get("content-length")
-    if declared is not None:
-        try:
-            declared_size = int(declared)
-        except ValueError:
-            raise _invalid("Content-Length is not a number") from None
-        if declared_size > MAX_JSON_BODY_BYTES:
-            raise _too_large()
+    if declared is None:
+        return None
+    try:
+        return int(declared)
+    except ValueError:
+        raise _invalid("Content-Length is not a number") from None
+
+
+async def _read_capped_body(request: Request) -> bytes:
+    declared_size = _declared_length(request)
+    if declared_size is not None and declared_size > MAX_JSON_BODY_BYTES:
+        # A body that cannot be drained in full is not drained at all: the client
+        # would see the connection close either way, so skip the wasted reads.
+        if declared_size <= MAX_DRAIN_BYTES:
+            await discard_body(request)
+        raise _too_large()
     body = bytearray()
     try:
         async for chunk in request.stream():
             body += chunk
             if len(body) > MAX_JSON_BODY_BYTES:
+                received = len(body)
+                body.clear()  # release the buffered megabyte before draining
+                await discard_body(request, already_received=received)
                 raise _too_large()
     except ClientDisconnect:
         raise _invalid("Request body was not received in full") from None

@@ -58,7 +58,7 @@ docker compose up -d --build
 .venv/bin/python -m pytest -q tests/test_identity.py tests/test_harness.py
 ```
 
-Result on December 5, 2026 (slice 1B): `52 passed` (45 in `tests/test_identity.py`, 7 in `tests/test_harness.py`), both on a database already holding earlier runs and on a fresh one after `docker compose down -v && docker compose up -d`. By hand: a token issued before `docker compose restart` still returned the same user afterwards, and returned 401 after `down -v`.
+Result on December 5, 2026 (slice 1B, after the finding T1 fix): `54 passed` (47 in `tests/test_identity.py`, 7 in `tests/test_harness.py`). The earlier 1B run gave `52 passed`, both on a database already holding earlier runs and on a fresh one after `docker compose down -v && docker compose up -d`. By hand: a token issued before `docker compose restart` still returned the same user afterwards, and returned 401 after `down -v`.
 
 The event harness defaults to `http://127.0.0.1:8080`. [HTTP helper guide](docs/test-harness.md)
 
@@ -68,6 +68,6 @@ The initial brief is recorded in [event/spec.md](event/spec.md). Add dated links
 
 ## Known limitations and submission
 
-Only `GET /api/health`, `POST /api/auth/register` and `GET /api/me` exist. Login, logout, the login rate limit, orgs and members, pagination, events, orders, payments, refunds, the ledger, the waitlist, check-in, CSV, covers and webhooks are not built yet, and no performance measurement or clean-clone boot check has been done. A request whose HTTP framing is malformed (for example a non-numeric `Content-Length`) is rejected by uvicorn itself with a plain-text 400, not the JSON error envelope. Update this section with the remaining gaps before submission.
+Only `GET /api/health`, `POST /api/auth/register` and `GET /api/me` exist. Login, logout, the login rate limit, orgs and members, pagination, events, orders, payments, refunds, the ledger, the waitlist, check-in, CSV, covers and webhooks are not built yet, and no performance measurement or clean-clone boot check has been done. A request whose HTTP framing is malformed (for example a non-numeric `Content-Length`) is rejected by uvicorn itself with a plain-text 400, not the JSON error envelope. An oversized JSON body gets its 413 after the server has read and discarded the rest of it, up to 16 MiB and 5 seconds; a client that writes a larger body, or writes it more slowly, before reading the reply may see the connection close instead of the 413. Update this section with the remaining gaps before submission.
 
 The entrant must email the public GitHub repository link to `pierresarrailh@gmail.com` before **7:00 p.m. ET on December 5, 2026**, with their name in the subject. Verify the final push is within the window and that an unauthenticated reviewer can open the repo.

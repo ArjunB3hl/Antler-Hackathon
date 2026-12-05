@@ -11,7 +11,10 @@ from __future__ import annotations
 
 import json
 import os
+import urllib.error
+import urllib.request
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from http.client import HTTPConnection
 from urllib.parse import urlsplit
@@ -297,3 +300,63 @@ def test_unknown_routes_are_404_envelopes(local_api, method, path):
     reply = local_api.send(request)
     assert_error(reply, 404, "not_found")
     assert reply.headers.get("Location") is None
+
+
+# --- oversized bodies with a write-everything-then-read client (finding T1) --
+
+
+def post_with_urllib(body: bytes) -> tuple[int | None, bytes | None, str | None]:
+    """POST like requests/urllib do: write the whole body, then read the reply.
+
+    Returns (status, body, transport error name). A server that answers early and
+    closes while the client is still writing shows up as a transport error here.
+    """
+    base = os.environ.get("APP_BASE_URL", "http://127.0.0.1:8080").rstrip("/")
+    request = urllib.request.Request(
+        base + "/api/auth/register",
+        data=body,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=30) as response:
+            return response.status, response.read(), None
+    except urllib.error.HTTPError as exc:
+        return exc.code, exc.read(), None
+    except (urllib.error.URLError, OSError) as exc:
+        reason = getattr(exc, "reason", exc)
+        return None, None, type(reason).__name__
+
+
+def assert_413_envelope(result) -> None:
+    status, body, transport_error = result
+    assert transport_error is None
+    assert status == 413
+    data = json.loads(body)
+    assert set(data) == {"error"} and set(data["error"]) == {"code", "message"}
+    assert isinstance(data["error"]["message"], str)
+    assert data["error"]["code"] == "payload_too_large"
+
+
+def oversized_register_body(name_length: int) -> bytes:
+    return json.dumps(register_body(name="N" * name_length)).encode()
+
+
+@pytest.mark.parametrize("size_label,name_length", [("2 MiB", 2 * 1_048_576), ("8 MiB", 8 * 1_048_576)])
+def test_oversized_body_is_413_for_clients_that_write_before_reading(local_api, size_label, name_length):
+    body = oversized_register_body(name_length)
+
+    sequential = [post_with_urllib(body) for _ in range(10)]
+    with ThreadPoolExecutor(max_workers=5) as pool:
+        concurrent = list(pool.map(lambda _: post_with_urllib(body), range(5)))
+
+    outcomes = [(status, error) for status, _, error in sequential + concurrent]
+    all_413 = all(outcome == (413, None) for outcome in outcomes)
+    assert all_413, outcomes
+    for result in sequential + concurrent:
+        assert_413_envelope(result)
+
+    health = local_api.send(Request("GET", "/api/health"))
+    assert health.status == 200
+    follow_up = local_api.send(Request("POST", "/api/auth/register", register_body()))
+    assert follow_up.status == 201

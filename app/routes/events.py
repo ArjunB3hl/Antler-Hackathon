@@ -5,7 +5,7 @@ permission (403), parse the body (400), detect state conflicts (409).
 
 Concurrency: every mutation of an event or of its ticket-type definitions runs in
 one transaction that first re-checks membership (row held FOR SHARE) and then
-locks the event row FOR UPDATE, then checks status, then writes. That one lock
+locks the event row FOR NO KEY UPDATE, then checks status, then writes. That one lock
 serializes publish, edit, cancel and ticket-type changes for the event. No pooled
 connection is held while a request body is being read.
 """
@@ -148,7 +148,7 @@ def _sales_window(body: CreateTicketTypeBody) -> tuple[datetime | None, datetime
 # --- SQL --------------------------------------------------------------------------
 
 _EVENT_IN_ORG = "SELECT 1 FROM events WHERE id = %s AND org_id = %s"
-_LOCK_EVENT = f"SELECT {EVENT_COLUMNS} FROM events WHERE id = %s AND org_id = %s FOR UPDATE"
+_LOCK_EVENT = f"SELECT {EVENT_COLUMNS} FROM events WHERE id = %s AND org_id = %s FOR NO KEY UPDATE"
 
 _INSERT_EVENT = f"""
 INSERT INTO events (id, org_id, title, description, timezone,
@@ -185,7 +185,12 @@ async def _require_event_in_org(conn: AsyncConnection, event_id: str, org_id: st
 
 
 async def _lock_event(conn: AsyncConnection, event_id: str, org_id: str) -> tuple:
-    """Inside a transaction: lock the event row FOR UPDATE and return it, or raise 404."""
+    """Inside a transaction: lock the event row FOR NO KEY UPDATE and return it, or raise 404.
+
+    NO KEY UPDATE, not UPDATE: inserts that reference the event (orders, tickets) take
+    FOR KEY SHARE on it, which UPDATE would block; it still conflicts with the FOR SHARE
+    that order creation takes, so orders and event changes serialize.
+    """
     if not is_well_formed_id(event_id):
         raise not_found()
     cur = await conn.execute(_LOCK_EVENT, (event_id, org_id))

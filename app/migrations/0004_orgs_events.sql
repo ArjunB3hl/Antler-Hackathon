@@ -21,7 +21,7 @@ CREATE TABLE memberships (
 CREATE INDEX memberships_user_id_idx ON memberships (user_id);
 
 -- An event row owns its status. Every mutation of an event or of its ticket-type
--- definitions locks this row first (SELECT ... FOR UPDATE), which serializes them.
+-- definitions locks this row first (SELECT ... FOR NO KEY UPDATE), which serializes them.
 CREATE TABLE events (
     id text PRIMARY KEY,
     seq bigint GENERATED ALWAYS AS IDENTITY UNIQUE,

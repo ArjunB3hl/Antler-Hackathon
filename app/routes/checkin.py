@@ -54,11 +54,6 @@ def _already_checked_in() -> ApiError:
     return ApiError(409, "already_checked_in", "This ticket is already checked in")
 
 
-def webhook_ticket(ticket: dict) -> dict:
-    """The ticket as webhooks carry it: the API object without its code."""
-    return {key: value for key, value in ticket.items() if key != "code"}
-
-
 async def check_in(request: Request) -> JSONResponse:
     user = await authenticate(request)
     org_id = request.path_params["org_id"]
@@ -92,11 +87,12 @@ async def check_in(request: Request) -> JSONResponse:
             row = await cur.fetchone()
             if row is None:  # cannot happen while the row lock is held; never a 200
                 raise _already_checked_in()
-            ticket = ticket_json(row)
+            # Staff covering the event see the code, as before (contract B3); webhooks never do.
+            ticket = ticket_json(row, include_code=True)
             # Committed exactly with the check-in. record_event strips `code` keys too.
             await record_event(
                 conn, org_id=org_id, event_type="ticket.checked_in",
-                data={"ticket": webhook_ticket(ticket)}, ticketing_event_id=event_id,
+                data={"ticket": ticket_json(row, include_code=False)}, ticketing_event_id=event_id,
             )
             return ticket
 

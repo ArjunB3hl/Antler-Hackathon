@@ -37,6 +37,8 @@ from tests.http_harness import Request
 ATTENDEE_KEYS = {
     "id", "order_id", "event_id", "ticket_type_id", "holder_email", "holder_name",
     "status", "price_cents", "checked_in_at", "created_at",
+    # Addendum B2: the shared serializer adds money, seat and transfer fields.
+    "price_paid_cents", "fee_cents", "tax_cents", "refunded_cents", "seat", "transfer_count",
 }
 
 
@@ -541,7 +543,7 @@ def test_export_columns_headers_and_every_status(local_api, ev, db_sql):
     assert reply.status == 200
     assert reply.headers["content-type"] == "text/csv; charset=utf-8"
     assert reply.headers["content-disposition"] == 'attachment; filename="attendees.csv"'
-    assert reply.body.split(b"\r\n")[0] == b"ticket_id,email,name,ticket_type,status,checked_in_at"
+    assert reply.body.split(b"\r\n")[0] == b"ticket_id,email,name,ticket_type,seat,status,checked_in_at"
     records = parse_export(reply)
     assert [r["ticket_id"] for r in records] == [i["id"] for i in items]
     assert [r["status"] for r in records] == ["valid", "void", "checked_in"]
@@ -554,7 +556,7 @@ def test_export_columns_headers_and_every_status(local_api, ev, db_sql):
 def test_export_of_an_event_without_tickets_is_just_the_header(ev):
     reply = get(f"{ev.base}/attendees.csv", ev.owner)
     assert reply.status == 200
-    assert reply.body == b"ticket_id,email,name,ticket_type,status,checked_in_at\r\n"
+    assert reply.body == b"ticket_id,email,name,ticket_type,seat,status,checked_in_at\r\n"
 
 
 def test_export_neutralizes_formulas_and_quotes_specials(local_api, ev):

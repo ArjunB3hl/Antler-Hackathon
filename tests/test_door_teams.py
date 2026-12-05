@@ -230,7 +230,7 @@ def test_export_follows_team_coverage(api, world, who, ev, visible):
     reply = get(f"{world.base(ev)}/attendees.csv", world.users[who])
     if visible:
         assert reply.status == 200
-        assert reply.body.split(b"\r\n", 1)[0] == b"ticket_id,email,name,ticket_type,status,checked_in_at"
+        assert reply.body.split(b"\r\n", 1)[0] == b"ticket_id,email,name,ticket_type,seat,status,checked_in_at"
     else:
         assert_hidden(reply)
 

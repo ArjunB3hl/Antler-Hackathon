@@ -34,6 +34,8 @@ from tests.http_harness import Request
 TICKET_KEYS = {
     "id", "order_id", "event_id", "ticket_type_id", "holder_email", "holder_name", "code",
     "status", "price_cents", "checked_in_at", "created_at",
+    # Addendum B2: the shared serializer adds money, seat and transfer fields.
+    "price_paid_cents", "fee_cents", "tax_cents", "refunded_cents", "seat", "transfer_count",
 }
 
 

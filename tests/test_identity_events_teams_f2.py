@@ -269,3 +269,185 @@ def test_event_patch_without_team_id_keeps_it_and_same_team_is_no_move(local_api
     assert reply.status == 200 and reply.json()["event"]["team_id"] == teams["L"]
     assert local_api.send(Request("PATCH", event_path(world, "none"), {"team_id": None},
                                   member_m.auth)).status == 200
+
+
+# --- (e) races, forced to overlap from psql (database-assisted) --------------------------------
+
+
+class Holder:
+    """psql holds a row lock (`lock_sql`, a SELECT ... FOR ...) in an open transaction until
+    released. Requests are seen blocked through pg_blocking_pids; no fixed sleeps."""
+
+    def __init__(self, db_sql, lock_sql: str):
+        import os
+        import shlex
+        import subprocess
+        import uuid
+
+        from tests.identity_events_support import REPO_ROOT
+
+        self.db_sql = db_sql
+        self.tag = uuid.uuid4().hex
+        self.proc = subprocess.Popen(
+            [*shlex.split(os.environ["GATEHOUSE_PSQL"]), "-qAt", "-c",
+             f"BEGIN; {lock_sql}; SELECT pg_sleep(60) /* holder {self.tag} */; COMMIT;"],
+            cwd=REPO_ROOT, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        self.pid = int(self._wait(
+            f"SELECT pid FROM pg_stat_activity WHERE query LIKE '%holder {self.tag}%' "
+            "AND state = 'active' AND pid <> pg_backend_pid()", str.isdigit, "holder never started"))
+
+    def _wait(self, sql: str, ok, what: str) -> str:
+        import time
+        deadline = time.monotonic() + 30
+        while True:
+            value = self.db_sql(sql)
+            if ok(value):
+                return value
+            assert time.monotonic() < deadline, what
+            time.sleep(0.2)
+
+    def wait_blocked(self, n: int) -> None:
+        self._wait(f"SELECT count(*) FROM pg_stat_activity WHERE pid <> {self.pid} "
+                   "AND cardinality(pg_blocking_pids(pid)) > 0", lambda v: v == str(n),
+                   f"expected {n} blocked request(s)")
+
+    def release(self) -> None:
+        if self.proc.poll() is None:
+            self.db_sql(f"SELECT pg_cancel_backend({self.pid})")
+        self.proc.wait(timeout=60)
+
+
+def patient():
+    import os
+
+    from tests.http_harness import LocalAPI
+    return LocalAPI(os.environ["APP_BASE_URL"], timeout=60.0)
+
+
+def test_db_assisted_team_delete_waits_for_a_racing_event_create(world, db_sql):
+    """Event create commits while the delete waits on the team row: 201, then 409."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    from tests.identity_events_support import checked_id
+    from tests.team_fixtures import event_body
+
+    api = patient()
+    team = checked_id(create_team(world.owner, world.org, "Racing", world.teams["V"])["id"])
+    holder = Holder(db_sql, f"SELECT 1 FROM teams WHERE id = '{team}' FOR KEY SHARE")
+    try:
+        with ThreadPoolExecutor(1) as pool:
+            deleting = pool.submit(api.send, Request("DELETE", f"/api/orgs/{world.org}/teams/{team}",
+                                                     headers=world.owner.auth))
+            holder.wait_blocked(1)
+            created = api.send(Request("POST", f"/api/orgs/{world.org}/events", event_body(team),
+                                       world.owner.auth))
+            holder.release()
+            deleted = deleting.result(timeout=90)
+    finally:
+        holder.release()
+    assert created.status == 201 and created.json()["event"]["team_id"] == team
+    assert_error(deleted, 409, "team_not_empty")
+
+
+def test_db_assisted_event_create_racing_a_committing_team_delete_is_404(world, db_sql):
+    """The delete holds the team row (stalled in its membership cascade) while an event create
+    queues behind it: 204, then 404 -- never a foreign-key 500."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    from tests.identity_events_support import checked_id
+    from tests.team_fixtures import event_body
+
+    api = patient()
+    team = checked_id(create_team(world.owner, world.org, "Doomed", world.teams["V"])["id"])
+    member = staff(api, world.owner, world.org)
+    add_team_member(world.owner, world.org, team, member.id, "member")
+    holder = Holder(db_sql, f"SELECT 1 FROM team_memberships WHERE team_id = '{team}' FOR UPDATE")
+    try:
+        with ThreadPoolExecutor(2) as pool:
+            deleting = pool.submit(api.send, Request("DELETE", f"/api/orgs/{world.org}/teams/{team}",
+                                                     headers=world.owner.auth))
+            holder.wait_blocked(1)
+            creating = pool.submit(api.send, Request("POST", f"/api/orgs/{world.org}/events",
+                                                     event_body(team), world.owner.auth))
+            holder.wait_blocked(2)
+            holder.release()
+            deleted, created = deleting.result(timeout=90), creating.result(timeout=90)
+    finally:
+        holder.release()
+    assert deleted.status == 204
+    assert_error(created, 404, "not_found")
+
+
+def test_db_assisted_concurrent_last_membership_removals(world, db_sql):
+    """Two lead removals that are each allowed (the user has two teams) but together would take
+    the user's last team: exactly one 204 and one 403; one team remains."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    from tests.identity_events_support import checked_id
+
+    api = patient()
+    owner, org, teams = world.owner, world.org, world.teams
+    lead = staff(api, owner, org)
+    add_team_member(owner, org, teams["T"], lead.id, "lead")
+    for _ in range(3):
+        user = staff(api, owner, org)
+        add_team_member(owner, org, teams["M"], user.id, "member")
+        add_team_member(owner, org, teams["S"], user.id, "member")
+        holder = Holder(db_sql, f"SELECT 1 FROM organizations WHERE id = '{checked_id(org)}' FOR NO KEY UPDATE")
+        try:
+            with ThreadPoolExecutor(2) as pool:
+                futures = [pool.submit(api.send, Request(
+                    "DELETE", f"/api/orgs/{org}/teams/{teams[t]}/members/{user.id}", headers=lead.auth))
+                    for t in ("M", "S")]
+                holder.wait_blocked(2)
+                holder.release()
+                replies = [f.result(timeout=90) for f in futures]
+        finally:
+            holder.release()
+        assert sorted(r.status for r in replies) == [204, 403]
+        assert_error(next(r for r in replies if r.status == 403), 403, "forbidden")
+        left = [t for t in ("M", "S") if any(
+            m["user"]["id"] == user.id for m in walk(api, f"/api/orgs/{org}/teams/{teams[t]}/members",
+                                                     owner.auth)[0])]
+        assert len(left) == 1
+
+
+# --- ruling 2: a team named in the body is 404 / 403 before the other fields' 400 -----------------
+
+
+def test_body_named_team_404_and_403_come_before_400(local_api, world):
+    owner, org, teams = world.owner, world.org, world.teams
+    plain = staff(local_api, owner, org)
+    member_m = staff(local_api, owner, org)
+    add_team_member(owner, org, teams["M"], member_m.id, "member")
+    other_owner = register(local_api)
+    other = create_org(local_api, other_owner)["id"]
+    foreign = create_team(other_owner, other, "Foreign")["id"]
+
+    def post(path, body, actor):
+        return local_api.send(Request("POST", f"/api/orgs/{org}{path}", body, actor.auth))
+
+    # Team create (TEAM-CREATE-PARENT-404): plain staff naming a foreign parent -> 404; plain staff
+    # with an invalid root body -> 403; a manager with a bad name -> 400.
+    assert_error(post("/teams", {"name": "X", "parent_team_id": foreign}, plain), 404, "not_found")
+    assert_error(post("/teams", {"name": ""}, plain), 403, "forbidden")
+    assert_error(post("/teams", {"name": "", "parent_team_id": teams["M"]}, plain), 403, "forbidden")
+    assert_error(post("/teams", {"name": "", "parent_team_id": foreign}, owner), 404, "not_found")
+    assert_error(post("/teams", {"name": ""}, owner), 400, "validation_error")
+    # Event create: invalid fields AND an unknown / uncovered team.
+    assert_error(post("/events", {"title": "", "team_id": MISSING}, owner), 404, "not_found")
+    assert_error(post("/events", {"title": "", "team_id": teams["S"]}, member_m), 403, "forbidden")
+    assert_error(post("/events", {"title": "", "team_id": teams["M"]}, member_m), 400, "validation_error")
+    # Event PATCH: an invalid field AND a move.
+    path = event_path(world, "L")
+    reply = local_api.send(Request("PATCH", path, {"title": "", "team_id": foreign}, owner.auth))
+    assert_error(reply, 404, "not_found")
+    reply = local_api.send(Request("PATCH", path, {"title": "", "team_id": teams["M"]}, member_m.auth))
+    assert_error(reply, 403, "forbidden")
+    reply = local_api.send(Request("PATCH", path, {"title": "", "team_id": 5}, owner.auth))
+    assert_error(reply, 400, "validation_error")
+    # Team PATCH: a foreign parent beats a bad name.
+    reply = local_api.send(Request("PATCH", f"/api/orgs/{org}/teams/{teams['S']}",
+                                   {"name": "", "parent_team_id": foreign}, owner.auth))
+    assert_error(reply, 404, "not_found")

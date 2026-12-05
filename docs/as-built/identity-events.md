@@ -115,6 +115,17 @@ join. Scope: `me-orgs:{user_id}`.
   The event column list and the `cover_url` line of `event_json` are untouched (they belong to
   the door writer).
 
+## Org-scoped reads in one snapshot (`app/org_reads.py`)
+
+`member_snapshot(request, org_id, user, allowed_roles=ANY_ROLE)` is an async context manager
+that yields `(conn, role)`. It opens one `REPEATABLE READ, READ ONLY` transaction on one
+pooled connection, runs `require_member` as its first query (404 / 403), and the caller's
+listing runs on the same connection. A caller removed from the org at the same moment as a
+new draft is created therefore sees either the page as it stood while they were a member, or a
+404: never data committed after their removal (Astra EVENT-LIST-AUTH). Used by `GET
+/api/orgs/{orgId}`, `GET /api/orgs/{orgId}/events` and the event detail; the other areas'
+org lists can use it the same way.
+
 ## How to test
 
 ```

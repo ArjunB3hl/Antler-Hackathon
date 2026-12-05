@@ -126,3 +126,22 @@ def test_verify_password_only_mismatch_is_false():
                 await verify_password(broken, "correct horse battery", limiter)
 
     asyncio.run(scenario())
+
+
+def test_first_page_that_needs_a_next_cursor_is_503_on_a_key_miss():
+    """Only a first page with no continuation may be served without the key."""
+    async def scenario():
+        app = SimpleNamespace(state=SimpleNamespace(pool=SlowPool(0.01), cursor_key=None))
+        page = read_page(request_for(app, b"limit=1"), SCOPE)
+        # Fits in one response: no key needed.
+        out = finish_page(request_for(app, b""), SCOPE, page, [(1,)],
+                          seq_of=lambda r: r[0], to_json=lambda r: r[0])
+        assert out == {"items": [1], "next_cursor": None}
+        # Needs a continuation: 503, never a page without its cursor.
+        with pytest.raises(ApiError) as info:
+            finish_page(request_for(app, b""), SCOPE, page, [(1,), (2,)],
+                        seq_of=lambda r: r[0], to_json=lambda r: r[0])
+        assert info.value.status_code == 503
+        await asyncio.sleep(0.05)
+
+    asyncio.run(scenario())

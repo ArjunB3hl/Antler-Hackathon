@@ -76,6 +76,7 @@ def user_json(user: dict[str, Any]) -> dict[str, str]:
     }
 
 
+_EMAIL_TAKEN = "SELECT 1 FROM users WHERE email_normalized = %s"
 _INSERT_USER = """
 INSERT INTO users (id, email, email_normalized, name, password_hash)
 VALUES (%s, %s, %s, %s, %s)
@@ -93,7 +94,14 @@ async def register(request: Request) -> JSONResponse:
     # No authentication, resource or permission check: anyone may register.
     body = await read_json_object(request, RegisterBody)
 
-    # Hash before taking a connection, so a slow hash never holds a pooled connection.
+    # A taken email is refused before hashing (audit 12): one cheap read, no argon2 spent.
+    # The unique constraint below still decides a concurrent race.
+    async with request.app.state.pool.connection() as conn:
+        cur = await conn.execute(_EMAIL_TAKEN, (email_key(body.email),))
+        if await cur.fetchone() is not None:
+            raise ApiError(409, "email_taken", "An account with this email already exists")
+
+    # Hash without holding a connection, so a slow hash never holds a pooled connection.
     password_hash = await hash_password(body.password, request.app.state.hash_limiter)
     token, digest = new_session_token()
 

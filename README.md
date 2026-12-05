@@ -6,7 +6,7 @@ Gatehouse is the backend API for a multi-tenant event ticketing platform. Organi
 
 ## Integration status
 
-This section describes the integrated tree and takes precedence over the older route lists in the introduction and in [Known limitations](#known-limitations-and-submission). It covers the base (boot, registration, `/api/me`, org create and read, event create, ticket types, publishing, the public event read) plus every merged change area. All 44 routes of the base spec are mounted; [Addendum A: Teams](event/addendum-a-teams.md) is not built yet.
+This section describes the integrated tree and takes precedence over the older route lists in the introduction and in [Known limitations](#known-limitations-and-submission). It covers the base (boot, registration, `/api/me`, org create and read, event create, ticket types, publishing, the public event read) plus every merged change area. All 44 routes of the base spec are mounted; [Addendum A: Teams](event/addendum-a-teams.md) is in progress: migration `0016_teams`, `team_id` on events, team create/list/members routes, team coverage on the door routes (check-in, attendees, CSV export/import, covers) and on the private event write routes are merged. Team PATCH/DELETE and changing an event's `team_id` are mounted but provisional (not yet tested); webhook recipients and the remaining producers are still to come.
 
 | Area | Built | Not built yet | Details |
 | --- | --- | --- | --- |

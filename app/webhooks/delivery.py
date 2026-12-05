@@ -298,7 +298,7 @@ async def claim_on(conn: Any, limit: int, busy_orgs: Sequence[str] = (),
     """The claim statement on an open transaction. An organization already sending `n`
     deliveries in this worker (`in_flight`) gets at most PER_ORG_IN_FLIGHT - n more, so one
     organization never holds more than PER_ORG_IN_FLIGHT slots across claims."""
-    per_org = min(limit, PER_ORG_IN_FLIGHT)
+    per_org = PER_ORG_IN_FLIGHT  # the turn bound; the final LIMIT enforces `limit`
     counts = {org: n for org, n in (in_flight or {}).items() if org and n > 0}
     cur = await conn.execute(
         _CLAIM, (list(busy_orgs), limit * CLAIM_WINDOW_FACTOR, list(counts), list(counts.values()),

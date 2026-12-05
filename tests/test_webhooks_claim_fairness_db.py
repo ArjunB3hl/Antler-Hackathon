@@ -38,11 +38,13 @@ async def main():
             busy = delivery.busy_organizations(c.org_id for c in first)
             second = await delivery.claim_on(conn, 16, busy, counts)
             third = await delivery.claim_on(conn, 16, [], {a: 2})
+            fourth = await delivery.claim_on(conn, 2, [], {a: 2})
             ours = {a, b}
             out = {
                 "first": sorted(c.org_id for c in first if c.org_id in ours),
                 "second": sorted(c.org_id for c in second if c.org_id in ours),
                 "third_a": sum(1 for c in third if c.org_id == a),
+                "fourth_a": sum(1 for c in fourth if c.org_id == a),
                 "per_org": delivery.PER_ORG_IN_FLIGHT,
             }
     print(json.dumps(out))
@@ -65,3 +67,5 @@ def test_a_backlogged_org_cannot_keep_another_orgs_delivery_from_being_claimed(l
     assert out["first"].count(a) + out["second"].count(a) <= cap
     # An org already sending 2 gets at most cap - 2 more in one claim.
     assert out["third_a"] <= cap - 2
+    # With only 2 free slots, an org with 2 in flight (under its cap) still gets 2 more.
+    assert out["fourth_a"] == 2

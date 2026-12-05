@@ -4,7 +4,8 @@ GET  /api/orgs/{orgId}/events/{eventId}/attendees         paginated tickets, `?q
 GET  /api/orgs/{orgId}/events/{eventId}/attendees.csv     every ticket, spreadsheet-safe CSV
 POST /api/orgs/{orgId}/events/{eventId}/attendees/import  multipart `file` -> {imported, errors}
 
-List: one indexed query per page on tickets (event_id, seq), oldest first, through
+List: membership, event and page read in one REPEATABLE READ, READ ONLY snapshot;
+one indexed query per page on tickets (event_id, seq), oldest first, through
 the shared pagination contract (app.pagination; the cursor scope binds event and `q`). Items are
 the ticket objects (app.orders.ticket_json) without `code`. `q` matches a
 case-insensitive substring of holder name or email; `%`, `_` and `\\` are escaped so
@@ -130,24 +131,41 @@ def like_pattern(q: str) -> str:
 # --- list ----------------------------------------------------------------------------
 
 
+async def _require_event_in_org(conn, org_id: str, event_id: str) -> None:
+    if not is_well_formed_id(event_id):
+        raise not_found()
+    cur = await conn.execute(_EVENT_IN_ORG, (event_id, org_id))
+    if await cur.fetchone() is None:
+        raise not_found()
+
+
 async def list_attendees(request: Request) -> JSONResponse:
-    _, _, event_id = await _member_and_event(request)
+    user = await authenticate(request)
+    org_id = request.path_params["org_id"]
+    event_id = request.path_params["event_id"]
     q = request.query_params.get("q", "")
-    if len(q) > MAX_QUERY_LENGTH or has_control(q):
-        raise ApiError(400, "validation_error", f"q must be at most {MAX_QUERY_LENGTH} characters "
-                       "with no control characters")
     # The filter is part of the scope: a cursor from one `q` is refused on another.
     scope = f"event-attendees:{event_id}:{q}"
-    page = read_page(request, scope)
     async with request.app.state.pool.connection() as conn:
-        if q:
-            pattern = like_pattern(q)
-            cur = await conn.execute(
-                _PAGE_SEARCH, (event_id, page.after, pattern, pattern, page.limit + 1)
-            )
-        else:
-            cur = await conn.execute(_PAGE, (event_id, page.after, page.limit + 1))
-        rows = await cur.fetchall()
+        # Membership, event and tickets from ONE snapshot (EVENT-LIST-AUTH): a member
+        # removed before this snapshot gets 404, never rows created after the removal.
+        async with conn.transaction():
+            await conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            await require_member(conn, org_id, user, ATTENDEE_VIEWERS)
+            await _require_event_in_org(conn, org_id, event_id)
+            # 400s only after the 404 checks.
+            if len(q) > MAX_QUERY_LENGTH or has_control(q):
+                raise ApiError(400, "validation_error", f"q must be at most {MAX_QUERY_LENGTH} "
+                               "characters with no control characters")
+            page = read_page(request, scope)
+            if q:
+                pattern = like_pattern(q)
+                cur = await conn.execute(
+                    _PAGE_SEARCH, (event_id, page.after, pattern, pattern, page.limit + 1)
+                )
+            else:
+                cur = await conn.execute(_PAGE, (event_id, page.after, page.limit + 1))
+            rows = await cur.fetchall()
     return JSONResponse(
         finish_page(request, scope, page, rows, lambda r: r[-1], lambda r: attendee_json(r[:-1]))
     )
@@ -157,10 +175,19 @@ async def list_attendees(request: Request) -> JSONResponse:
 
 
 async def export_attendees(request: Request) -> Response:
-    _, _, event_id = await _member_and_event(request)
+    user = await authenticate(request)
+    org_id = request.path_params["org_id"]
+    event_id = request.path_params["event_id"]
     async with request.app.state.pool.connection() as conn:
-        cur = await conn.execute(_EXPORT, (event_id,))
-        rows = await cur.fetchall()
+        # One snapshot for membership, event and every row (EVENT-LIST-AUTH). The rows are
+        # read in full inside it, then the snapshot closes before anything is sent, so a
+        # slow client never holds a transaction open.
+        async with conn.transaction():
+            await conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            await require_member(conn, org_id, user, ATTENDEE_VIEWERS)
+            await _require_event_in_org(conn, org_id, event_id)
+            cur = await conn.execute(_EXPORT, (event_id,))
+            rows = await cur.fetchall()
     text = export_csv(
         (
             ticket_id, email, name, ticket_type, status,

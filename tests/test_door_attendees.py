@@ -539,3 +539,14 @@ def test_cursor_from_one_query_is_refused_on_another(local_api, ev):
 def test_q_with_control_characters_or_too_long_is_400(local_api, ev):
     assert_error_body(*sb(list_page(local_api, ev, "?q=%00")), 400, "validation_error")
     assert_error_body(*sb(list_page(local_api, ev, "?q=" + "a" * 201)), 400, "validation_error")
+
+
+def test_db_assisted_removed_member_gets_404_on_list_and_export(local_api, ev, make_staff, db_sql):
+    staff = register(local_api)
+    make_staff(ev.org_id, staff)
+    do_import(ev, csv_bytes(rows(2)))
+    assert list_page(local_api, ev, user=staff).status == 200
+    db_sql(f"DELETE FROM memberships WHERE org_id = '{checked_id(ev.org_id)}' "
+           f"AND user_id = '{checked_id(staff.id)}'")
+    assert_error_body(*sb(list_page(local_api, ev, user=staff)), 404, "not_found")
+    assert_error_body(*sb(get(f"{ev.base}/attendees.csv", staff)), 404, "not_found")

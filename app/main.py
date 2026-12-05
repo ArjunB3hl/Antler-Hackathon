@@ -10,6 +10,7 @@ uvicorn), SecurityHeaders, then Starlette with its routes and error handlers.
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import logging
 import time
@@ -52,7 +53,16 @@ async def lifespan(app: Starlette) -> AsyncIterator[None]:
     try:
         yield
     finally:
-        await pool.close()
+        # Stop this worker's background tasks before closing the pool they use.
+        # gather(return_exceptions=True) waits for both even if one already died
+        # with another exception, and the pool closes whatever happens.
+        tasks = (app.state.webhook_worker, app.state.expiry_sweep)
+        try:
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+        finally:
+            await pool.close()
 
 
 class SecurityHeaders:

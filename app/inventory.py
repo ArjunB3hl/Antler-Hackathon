@@ -47,15 +47,20 @@ LIMIT %s
 FOR NO KEY UPDATE OF o
 """
 
-_LOCK_EVENT_SHARE = "SELECT 1 FROM events WHERE id = %s FOR SHARE"
+_LOCK_EVENT_SHARE = "SELECT status FROM events WHERE id = %s FOR SHARE"
 
 _ITEMS_FOR_RELEASE = (
     "SELECT ticket_type_id, quantity FROM order_items WHERE order_id = %s ORDER BY ticket_type_id"
 )
 
-_MARK_EXPIRED = "UPDATE orders SET status = 'expired' WHERE id = %s AND status = 'pending'"
+# RETURNING: holds are released only for orders this statement actually moved to expired.
+_MARK_EXPIRED = (
+    "UPDATE orders SET status = 'expired' WHERE id = %s AND status = 'pending' RETURNING id"
+)
 
-_MARK_EXPIRED_MANY = "UPDATE orders SET status = 'expired' WHERE id = ANY(%s) AND status = 'pending'"
+_MARK_EXPIRED_MANY = (
+    "UPDATE orders SET status = 'expired' WHERE id = ANY(%s) AND status = 'pending' RETURNING id"
+)
 
 _ITEMS_FOR_RELEASE_MANY = """
 SELECT ticket_type_id, sum(quantity)::int FROM order_items
@@ -89,9 +94,19 @@ async def release_order_holds(conn: AsyncConnection, order_id: str) -> None:
 
 
 async def expire_order(conn: AsyncConnection, order_id: str) -> None:
-    """Mark a locked pending order expired and release its holds."""
-    await conn.execute(_MARK_EXPIRED, (order_id,))
+    """Mark a locked pending order expired and release its holds (nothing if not pending)."""
+    cur = await conn.execute(_MARK_EXPIRED, (order_id,))
+    if await cur.fetchone() is None:
+        return
     await release_order_holds(conn, order_id)
+
+
+async def _event_open_for_expiry(conn: AsyncConnection, event_id: str) -> bool:
+    """Take the event row FOR SHARE and re-read its status under that lock. A cancelled (or
+    missing) event has nothing to expire: its cascade already settled every pending order."""
+    cur = await conn.execute(_LOCK_EVENT_SHARE, (event_id,))
+    row = await cur.fetchone()
+    return row is not None and row[0] != "cancelled"
 
 
 async def _expire_locked(conn: AsyncConnection, due: list[str]) -> int:
@@ -100,11 +115,14 @@ async def _expire_locked(conn: AsyncConnection, due: list[str]) -> int:
     # One release per ticket type across the whole batch, in ascending id: releasing order
     # by order would lock types out of global order (order 1 holds B, order 2 holds A) and
     # could deadlock with a create-order that locks A then B.
-    await conn.execute(_MARK_EXPIRED_MANY, (due,))
-    cur = await conn.execute(_ITEMS_FOR_RELEASE_MANY, (due,))
+    cur = await conn.execute(_MARK_EXPIRED_MANY, (due,))
+    expired = [row[0] for row in await cur.fetchall()]
+    if not expired:
+        return 0
+    cur = await conn.execute(_ITEMS_FOR_RELEASE_MANY, (expired,))
     for ticket_type_id, units in await cur.fetchall():
         await release_inventory(conn, ticket_type_id, units)
-    return len(due)
+    return len(expired)
 
 
 async def expire_due_orders_of_event(conn: AsyncConnection, *, event_id: str, limit: int = 100) -> int:
@@ -112,7 +130,8 @@ async def expire_due_orders_of_event(conn: AsyncConnection, *, event_id: str, li
     event, taking the event row FOR SHARE first and skipping order rows other transactions
     hold (a pay or cancel holding one judges its expiry itself). Returns how many expired.
     """
-    await conn.execute(_LOCK_EVENT_SHARE, (event_id,))
+    if not await _event_open_for_expiry(conn, event_id):
+        return 0
     cur = await conn.execute(_DUE_OF_EVENT, (event_id, limit))
     return await _expire_locked(conn, [row[0] for row in await cur.fetchall()])
 
@@ -128,7 +147,8 @@ async def expire_due_holds_for(
     """
     # Event row first, FOR SHARE (global lock order: event -> orders -> ticket types), so an
     # event-cancel cascade, which takes it FOR NO KEY UPDATE, never meets this half-way.
-    await conn.execute(_LOCK_EVENT_SHARE, (event_id,))
+    if not await _event_open_for_expiry(conn, event_id):
+        return 0
     cur = await conn.execute(_DUE_FOR_TYPES, (event_id, ticket_type_ids, limit))
     return await _expire_locked(conn, [row[0] for row in await cur.fetchall()])
 

@@ -96,7 +96,8 @@ def test_db_assisted_delivers_signed_event_once(org_setup, receiver):
     assert body["type"] == "order.paid"
     assert body["data"] == {"order": {"id": "o-1", "status": "paid", "total_cents": 2500,
                                       "tickets": [{"id": "t-1", "holder_email": "x@y.test"}]}}
-    assert b"never-sent" not in req.body and b'"code"' not in req.body
+    code_sent = b"never-sent" in req.body or b'"code"' in req.body
+    assert not code_sent, "a ticket code reached the receiver"
     stored = psql(f"SELECT body FROM webhook_events WHERE id = '{checked_id(body['id'])}'")
     assert stored.encode() == req.body, "the sent bytes are the stored body"
     assert _wait_until(lambda: _delivery_states(hook.id) == [(body["id"], "delivered", "1")], WAIT)
@@ -262,6 +263,7 @@ def test_db_assisted_delivery_logs_hold_no_url_secret_or_body(org_setup, receive
     record_events(org, [("order.paid", {"order": {"id": marker}})])
     assert len(receiver.wait_for(path, 2, timeout=BASE + WAIT)) == 2
     logs = api_logs()
-    assert hook.secret not in logs, "webhook secret in logs"
+    secret_logged = hook.secret in logs
+    assert not secret_logged, "webhook secret in logs"
     assert tag not in logs, "webhook URL in logs"
     assert marker not in logs, "event body in logs"

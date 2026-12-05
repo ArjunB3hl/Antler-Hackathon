@@ -1,8 +1,10 @@
 """POST /api/orgs/{orgId}/events/{eventId}/check-in (owner, staff; body `code`) -> 200 {ticket}.
 
-Order: authenticate (401); membership and event-in-org (404); body (400); then one
-transaction, following the global lock order (membership -> event -> ticket):
-membership re-checked FOR SHARE; event row FOR SHARE with its status read (a
+Order: authenticate (401); membership, event-in-org and team coverage (404, from
+app.door_access, before the body is read, so a hidden event is a 404 even with a valid
+code); body (400); then one transaction, following the global lock order (membership ->
+event -> ticket): membership re-checked FOR SHARE; event row FOR SHARE with its status
+and team read and coverage re-judged under that lock (a
 concurrent cancellation takes this row FOR NO KEY UPDATE, so it is ordered wholly
 before or after us and nothing of ours lands after it); the ticket row found through
 the unique index on `code` (scoped to this event) and locked FOR NO KEY UPDATE; its
@@ -22,15 +24,15 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse
 
 from app.auth import authenticate
+from app.door_access import require_event_access
 from app.errors import ApiError
 from app.http import StrictBody, read_json_object
 from app.orders import TICKET_COLUMNS, ticket_json
-from app.orgs import ANY_ROLE, not_found, require_member
+from app.orgs import not_found
 from app.txretry import with_deadlock_retry
-from app.validation import has_control, is_well_formed_id
+from app.validation import has_control
 from app.webhooks.events import record_event
 
-CHECKERS = ANY_ROLE
 MAX_CODE_LENGTH = 256
 
 
@@ -38,8 +40,6 @@ class CheckInBody(StrictBody):
     code: str
 
 
-_EVENT_IN_ORG = "SELECT 1 FROM events WHERE id = %s AND org_id = %s"
-_EVENT_FOR_SHARE = "SELECT status FROM events WHERE id = %s AND org_id = %s FOR SHARE"
 _LOCK_TICKET = (
     "SELECT id, status FROM tickets WHERE code = %s AND event_id = %s FOR NO KEY UPDATE"
 )
@@ -64,12 +64,7 @@ async def check_in(request: Request) -> JSONResponse:
     org_id = request.path_params["org_id"]
     event_id = request.path_params["event_id"]
     async with request.app.state.pool.connection() as conn:
-        await require_member(conn, org_id, user, CHECKERS)
-        if not is_well_formed_id(event_id):
-            raise not_found()
-        cur = await conn.execute(_EVENT_IN_ORG, (event_id, org_id))
-        if await cur.fetchone() is None:
-            raise not_found()
+        await require_event_access(conn, org_id, event_id, user)  # 404 incl. teams, before the body
 
     body = await read_json_object(request, CheckInBody)
     code = body.code
@@ -78,11 +73,8 @@ async def check_in(request: Request) -> JSONResponse:
 
     async def work(conn) -> dict:
         async with conn.transaction():
-            await require_member(conn, org_id, user, CHECKERS, lock=True)
-            cur = await conn.execute(_EVENT_FOR_SHARE, (event_id, org_id))
-            event = await cur.fetchone()
-            if event is None:
-                raise not_found()
+            # Membership FOR SHARE, event row FOR SHARE, team coverage re-judged under them.
+            event_status = await require_event_access(conn, org_id, event_id, user, lock="share")
             cur = await conn.execute(_LOCK_TICKET, (code, event_id))
             locked = await cur.fetchone()
             if locked is None:
@@ -92,7 +84,7 @@ async def check_in(request: Request) -> JSONResponse:
                 raise _already_checked_in()
             if status == "void":
                 raise ApiError(409, "ticket_void", "This ticket is void")
-            if event[0] == "cancelled":
+            if event_status == "cancelled":
                 # Judged under the event lock (CANCEL-LOCK). The cancel cascade voids every
                 # ticket, so a still-valid ticket here is a fallback that is never checked in.
                 raise ApiError(409, "event_cancelled", "The event is cancelled")
@@ -104,7 +96,7 @@ async def check_in(request: Request) -> JSONResponse:
             # Committed exactly with the check-in. record_event strips `code` keys too.
             await record_event(
                 conn, org_id=org_id, event_type="ticket.checked_in",
-                data={"ticket": webhook_ticket(ticket)},
+                data={"ticket": webhook_ticket(ticket)}, ticketing_event_id=event_id,
             )
             return ticket
 

@@ -44,7 +44,8 @@ def test_create_returns_webhook_and_secret_once(local_api, owner_org):
     assert hook["org_id"] == org and hook["url"] == PUBLIC_URL
     assert hook["events"] == ["order.paid", "order.refunded"]
     assert TIMESTAMP_RE.fullmatch(hook["created_at"])
-    assert isinstance(data["secret"], str) and len(data["secret"]) >= 40
+    secret_shape_ok = isinstance(data["secret"], str) and len(data["secret"]) >= 40
+    assert secret_shape_ok, "secret must be a string of at least 40 characters"
     secret = data["secret"]
 
     listed = local_api.send(Request("GET", f"/api/orgs/{org}/webhooks", headers=owner.auth))
@@ -53,7 +54,8 @@ def test_create_returns_webhook_and_secret_once(local_api, owner_org):
     assert set(page) == {"items", "next_cursor"} and page["next_cursor"] is None
     assert [set(i) for i in page["items"]] == [WEBHOOK_KEYS]
     assert page["items"][0] == hook
-    assert secret.encode() not in listed.body, "the secret must not be listed"
+    secret_listed = secret.encode() in listed.body
+    assert not secret_listed, "the secret must not be listed"
 
 
 def test_allow_listed_host_is_exempt_case_insensitively(local_api, owner_org):
@@ -214,5 +216,6 @@ def test_db_assisted_secret_never_reaches_the_logs(local_api, owner_org):
     hook = create_webhook(local_api, owner, org, PUBLIC_URL + "?token=abc", ["order.paid"])
     local_api.send(Request("GET", f"/api/orgs/{org}/webhooks", headers=owner.auth))
     logs = api_logs()
-    assert hook.secret not in logs, "a webhook secret appeared in the api logs"
+    secret_logged = hook.secret in logs
+    assert not secret_logged, "a webhook secret appeared in the api logs"
     assert "token=abc" not in logs

@@ -124,11 +124,19 @@ async def lead_user_ids(conn: AsyncConnection, team_id: str | None) -> frozenset
 _TEAM_IN_ORG = "SELECT parent_team_id FROM teams WHERE id = %s AND org_id = %s"
 
 
-async def require_team_in_org(conn: AsyncConnection, team_id: str, org_id: str) -> str | None:
-    """Return the team's parent_team_id, or raise 404 (malformed, unknown, or another org's)."""
+async def require_team_in_org(conn: AsyncConnection, team_id: str, org_id: str, *,
+                              lock: bool = False) -> str | None:
+    """Return the team's parent_team_id, or raise 404 (malformed, unknown, or another org's).
+
+    lock=True (inside a transaction that is about to WRITE this team id, e.g. an event's
+    team_id, without holding the organization lock): hold the team row FOR KEY SHARE until
+    commit. DELETE team takes the row FOR UPDATE before checking that the team is empty, so a
+    racing writer either commits first (the delete answers 409 team_not_empty) or finds the
+    team gone (404) -- never a foreign-key error.
+    """
     if not is_well_formed_id(team_id):
         raise not_found()
-    cur = await conn.execute(_TEAM_IN_ORG, (team_id, org_id))
+    cur = await conn.execute(_TEAM_IN_ORG + (" FOR KEY SHARE" if lock else ""), (team_id, org_id))
     row = await cur.fetchone()
     if row is None:
         raise not_found()

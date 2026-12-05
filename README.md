@@ -6,7 +6,7 @@ Gatehouse is the backend API for a multi-tenant event ticketing platform. Organi
 
 ## Integration status
 
-This section describes the integrated tree and takes precedence over the older route lists in the introduction and in [Known limitations](#known-limitations-and-submission). It covers the base (boot, registration, `/api/me`, org create and read, event create, ticket types, publishing, the public event read) plus every merged change area. All 44 routes of the base spec are mounted; [Addendum A: Teams](event/addendum-a-teams.md) is not built yet.
+This section describes the integrated tree and takes precedence over the older route lists in the introduction and in [Known limitations](#known-limitations-and-submission). It covers the base (boot, registration, `/api/me`, org create and read, event create, ticket types, publishing, the public event read) plus every merged change area. All 44 routes of the base spec are mounted; [Addendum A: Teams](event/addendum-a-teams.md) is in progress: migration `0016_teams`, `team_id` on events, all seven team routes (create, list, PATCH, DELETE, members list/add/remove) and event team moves, and team scope on the door routes, the private event write routes, orders (detail, pay, cancel, org list, lead ledger), refunds and event cancel are merged. Every webhook producer passes `ticketing_event_id`; the webhooks recipient change (migration `0017`) is still to come.
 
 | Area | Built | Not built yet | Details |
 | --- | --- | --- | --- |
@@ -89,7 +89,7 @@ From a fresh clone, `docker compose up` must bring up all dependencies and serve
 
 **Lock strength.** Every explicit exclusive row lock is `FOR NO KEY UPDATE`. Inserting a ticket takes `FOR KEY SHARE` on its event, order and ticket type, which does not conflict with `FOR NO KEY UPDATE`; so a pay racing "add a ticket type" or "publish" on the same event, and a create-order racing "add a ticket type", never deadlock (50 rounds each in the tests, with Postgres's own `pg_stat_database.deadlocks` counter unchanged).
 
-**Ledger.** `GET /api/orgs/{orgId}/ledger` (owner only; staff 403; non-member, unknown or malformed org 404) → `{"items", "next_cursor", "summary"}`, entries `{id, org_id, order_id, type, amount_cents, created_at}` oldest first through the shared pagination (`app/pagination.py`, scope `org-ledger:{orgId}`), and `summary = {gross_cents, refunded_cents, net_cents}` over the whole org. The membership check, the page and the summary come from one `REPEATABLE READ, READ ONLY` transaction, so the summary agrees with the entries and a just-removed owner sees nothing newer.
+**Ledger.** `GET /api/orgs/{orgId}/ledger` (owner: every entry; since Addendum A a team lead sees only the entries of events they lead, see [Addendum A](#as-built-addendum-a-teams-orders); other staff 403; non-member, unknown or malformed org 404) → `{"items", "next_cursor", "summary"}`, entries `{id, org_id, order_id, type, amount_cents, created_at}` oldest first through the shared pagination (`app/pagination.py`, scope `org-ledger:{orgId}`), and `summary = {gross_cents, refunded_cents, net_cents}` over the whole org. The membership check, the page and the summary come from one `REPEATABLE READ, READ ONLY` transaction, so the summary agrees with the entries and a just-removed owner sees nothing newer.
 
 **Owned elsewhere.** Refunds, the waitlist routes and the event-cancel cascade belong to the refunds-waitlist area. Open: whether a zero-total order fires `order.paid` (marked in `app/routes/orders.py`).
 
@@ -99,13 +99,26 @@ From a fresh clone, `docker compose up` must bring up all dependencies and serve
 
 **Expiry sweep** (`app/expiry.py`). Every API worker runs one background task, started by one line in the lifespan, that every 250 ms finds events with due pending orders and expires them one event per transaction: event row `FOR SHARE`, then up to 100 due orders of that event in ascending id `FOR NO KEY UPDATE SKIP LOCKED` (a pay or cancel holding one judges it itself), then the summed units per ticket type released in ascending id. It survives database outages (one sanitized warning when a failure streak starts, one info line when it ends; the exception type only) and stops by itself once the worker's pool closes at shutdown. Pay, cancel and the create-order pre-step never rely on it. Verified once with `ORDER_HOLD_SECONDS=2` on the dev stack: `expires_at − created_at` was 2 s, and 3.5 s later, with no other request, the order was `expired` and its unit available again.
 
-**Lists** (`app/routes/order_lists.py`, all through the shared pagination, oldest first): `GET /api/me/orders` (the caller's orders, scope `me-orders:{userId}`), `GET /api/me/tickets` (tickets whose holder email key equals the caller's, any status, including tickets without an order; scope `me-tickets:{userId}`), `GET /api/orgs/{orgId}/orders` (owner or staff; orders of every event of the org; scope `org-orders:{orgId}`). Order items are orders without tickets. Each list reads its membership check (if any) and rows in one `REPEATABLE READ, READ ONLY` transaction; a cursor from another list or owner → 400; 404 for a non-member comes before a bad-cursor 400.
+**Lists** (`app/routes/order_lists.py`, all through the shared pagination, oldest first): `GET /api/me/orders` (the caller's orders, scope `me-orders:{userId}`), `GET /api/me/tickets` (tickets whose holder email key equals the caller's, any status, including tickets without an order; scope `me-tickets:{userId}`), `GET /api/orgs/{orgId}/orders` (owner or staff; orders of every event of the org the caller covers, see [Addendum A](#as-built-addendum-a-teams-orders); scope `org-orders:{orgId}`). Order items are orders without tickets. Each list reads its membership check (if any) and rows in one `REPEATABLE READ, READ ONLY` transaction; a cursor from another list or owner → 400; 404 for a non-member comes before a bad-cursor 400.
 
 **Waitlist release hook.** `release_inventory` (`app/inventory.py`) decrements `held` and then calls `app.waitlist.on_inventory_released(conn, ticket_type_id, units)` in the same transaction, still holding the ticket-type row lock, with the event row held `FOR SHARE` by every caller (pay's expiry path, order cancel, the sweep, the create-order pre-step and door's CSV-import pre-step); the hook never takes the event lock. So a cancelled or expired unit goes to the first waiting buyer (price > 0: a pending order holding it; price 0: a paid order with its ticket) before any public order can take it, and returns to public sale only when the waitlist is empty. A promoted order that is cancelled or expires passes the unit to the next waiter. Refunds call the hook themselves; event cancel resets counters without it. Tests: `tests/test_orders_promotion.py`.
 
 **Frozen helper names.** Others import these, so they are never renamed, removed or given different parameters (adding is fine): in `app/inventory.py` `release_inventory(conn, ticket_type_id, units)`, `release_order_holds(conn, order_id)`, `expire_order(conn, order_id)`, `expire_due_orders(conn, *, event_id, limit=100)` (same as `expire_due_orders_of_event`), `expire_due_orders_of_event(conn, *, event_id, limit=100)`, `expire_due_holds_for(conn, *, event_id, ticket_type_ids, limit=100)`; in `app/routes/orders.py` `expire_overdue_holds(pool, event_id, ticket_type_ids)`.
 
 **Log check.** `scripts/log_markers_orders.py` (standard library; `APP_BASE_URL` and `GATEHOUSE_COMPOSE`, no defaults; refuses frozen projects; restarts nothing) plants fresh markers in card numbers, idempotency keys, bodies, query strings, tokens and runtime ticket codes across pay success, decline, invalid card, replay, rollback, cancel and the lists, then counts them in the api, db and migrator output. Exit 1 if any count is above 0.
+
+### As built (Addendum A, teams: orders)
+
+`app/order_scope.py` is the one place each order handler decides team scope; it only calls `app.teams` (`load_scope`, `COVERS_SQL`, `LEADS_SQL`) and runs inside the same snapshot as the rows it guards. Staff in no team behave exactly as before (rule 3); the base order, pay, list and ledger tests pass unmodified.
+
+- `GET /api/orders/{orderId}`: the buyer always reads their own order (rule 9). Anyone else: 401 → not an org member 404 → does not cover the order's event 404 (the same body as an unknown id) → 200.
+- `POST /api/orders/{orderId}/pay` and `/cancel`: still buyer-only. Non-buyer: not a member 404 → does not cover the event 404 → covers it 403. The buyer's own order is never affected by teams.
+- `GET /api/orgs/{orgId}/orders`: 401 → 404 → 400. Rows are filtered in SQL by coverage of the order's event (`COVERS_SQL` on `events.team_id`) before cursor and limit, in one `REPEATABLE READ, READ ONLY` snapshot with the membership check and `load_scope`; always staff visibility, even for orders the caller bought. Re-evaluated on every page, so an old cursor after a membership change returns only what the caller covers now.
+- `GET /api/orgs/{orgId}/ledger`: 401 → 404 → staff who lead nothing 403 → 400. Owner: every entry. A lead: only entries whose order's event they lead (`LEADS_SQL`), and `summary` over exactly those entries, page and summary in one snapshot. Each entry has one order and one event, so overlapping led subtrees never repeat an entry or double an amount; unassigned events are excluded for leads.
+- `GET /api/me/orders`, `GET /api/me/tickets` and idempotent order replays are unchanged.
+- `order.paid` passes `ticketing_event_id` (the order's event) to `record_event`, which chooses lead-created webhook recipients.
+
+Tests: `tests/test_orders_teams.py` (tree Toronto > Music > Jazz, Toronto > Sports, plus an unassigned event).
 
 ### Build order
 
@@ -171,7 +184,7 @@ The event harness defaults to `http://127.0.0.1:8080`. [HTTP helper guide](docs/
 
 ## Addenda and decisions
 
-The initial brief is recorded in [event/spec.md](event/spec.md). Add dated links here as the organizer releases amendments. Addenda so far: [Addendum A: Teams](event/addendum-a-teams.md) (December 5, 2026). Use [DECISIONS.md](DECISIONS.md) for judgments about unspecified behavior. [HARNESS.md](HARNESS.md) contains the two kickoff prompts.
+The initial brief is recorded in [event/spec.md](event/spec.md). Add dated links here as the organizer releases amendments. Addenda so far: [Addendum A: Teams](event/addendum-a-teams.md) (December 5, 2026); [Addendum B: Promo codes, transfers, seats and fees](event/addendum-b-promo-transfers-seats-fees.md) (December 5, 2026). Use [DECISIONS.md](DECISIONS.md) for judgments about unspecified behavior. [HARNESS.md](HARNESS.md) contains the two kickoff prompts.
 
 ## Known limitations and submission
 

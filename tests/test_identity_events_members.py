@@ -274,6 +274,27 @@ def assert_one_owner_left(api, a, b, org_id: str) -> None:
     raise AssertionError("neither user can read the org")
 
 
+DEMOTED = (403, "forbidden")  # the caller was demoted to staff before its request arrived
+REMOVED = (404, "not_found")  # the caller was removed before its request arrived
+
+
+def assert_race(replies, outcomes) -> None:
+    """replies[i] answered request i; outcomes[i] = (success status, late-arrival error).
+
+    Exactly one request succeeds and nothing is a 5xx. When the two overlap, the loser gets
+    409 last_owner. When the winner had already committed before the loser arrived, the
+    loser's caller is by then staff or not a member, and the 404 -> 403 -> 409 order gives
+    its late-arrival error, as in the sequential case (decided by Fable, option A). The
+    strict 409 claim lives in the forced-overlap tests below.
+    """
+    assert all(r.status is not None and r.status < 500 for r in replies)
+    winners = [i for i, (r, (ok, _)) in enumerate(zip(replies, outcomes)) if r.status == ok]
+    assert len(winners) == 1
+    loser = replies[1 - winners[0]]
+    assert (loser.status, loser.json()["error"]["code"]) in {(409, "last_owner"),
+                                                             outcomes[1 - winners[0]][1]}
+
+
 def test_mutual_demotion_race_30_rounds(local_api, send_together, pair):
     a, b = pair
     for _ in range(30):
@@ -282,8 +303,7 @@ def test_mutual_demotion_race_30_rounds(local_api, send_together, pair):
             Request("PATCH", f"{members_path(org_id)}/{b.id}", {"role": "staff"}, a.auth),
             Request("PATCH", f"{members_path(org_id)}/{a.id}", {"role": "staff"}, b.auth),
         )
-        assert sorted([r1.status, r2.status]) == [200, 409]
-        assert (r1 if r1.status == 409 else r2).json()["error"]["code"] == "last_owner"
+        assert_race([r1, r2], [(200, DEMOTED), (200, DEMOTED)])
         assert_one_owner_left(local_api, a, b, org_id)
 
 
@@ -295,12 +315,12 @@ def test_mutual_removal_race(local_api, send_together, pair):
             Request("DELETE", f"{members_path(org_id)}/{b.id}", headers=a.auth),
             Request("DELETE", f"{members_path(org_id)}/{a.id}", headers=b.auth),
         )
-        assert sorted([r1.status, r2.status]) == [204, 409]
-        assert (r1 if r1.status == 409 else r2).json()["error"]["code"] == "last_owner"
+        assert_race([r1, r2], [(204, REMOVED), (204, REMOVED)])
         assert_one_owner_left(local_api, a, b, org_id)
 
 
 def test_both_owners_leave_at_once(local_api, send_together, pair):
+    """Strict: whichever leaves second is still an owner and the last one, so always 409."""
     a, b = pair
     for _ in range(10):
         org_id = two_owner_org(local_api, a, b)
@@ -321,8 +341,9 @@ def test_demote_racing_remove(local_api, send_together, pair):
             Request("PATCH", f"{members_path(org_id)}/{b.id}", {"role": "staff"}, a.auth),
             Request("DELETE", f"{members_path(org_id)}/{a.id}", headers=b.auth),
         )
-        assert sorted([r1.status, r2.status]) in ([200, 409], [204, 409])
-        assert (r1 if r1.status == 409 else r2).json()["error"]["code"] == "last_owner"
+        # A's PATCH can only arrive late after B removed A (404); B's DELETE only after A
+        # demoted B (403).
+        assert_race([r1, r2], [(200, REMOVED), (204, DEMOTED)])
         assert_one_owner_left(local_api, a, b, org_id)
 
 
@@ -358,45 +379,73 @@ def test_add_racing_remove_of_the_same_user(local_api, send_together, pair):
 
 
 @pytest.mark.parametrize("action", ["demote", "remove"])
-def test_db_assisted_mutual_forced_overlap(local_api, send_together, pair, db_sql, action):
-    """Both requests queue on the org-row lock held from psql, so they overlap by construction:
-    exactly one success and one 409 last_owner, whatever the host speed."""
+def test_db_assisted_mutual_forced_overlap(pair, db_sql, action):
+    """Overlap by construction: psql holds the org row, both requests are seen blocked behind
+    it, then the holder is cancelled. Exactly one success and one 409 last_owner, whatever
+    the host speed (no fixed sleep; the requests use a client with a long timeout)."""
     import os
     import shlex
     import subprocess
     import time
+    from concurrent.futures import ThreadPoolExecutor
 
+    from tests.http_harness import LocalAPI
     from tests.identity_events_support import REPO_ROOT, checked_id
 
+    patient = LocalAPI(os.environ["APP_BASE_URL"], timeout=60.0)
     a, b = pair
+    if action == "demote":
+        ok = 200
+        requests = (
+            lambda org: Request("PATCH", f"{members_path(org)}/{b.id}", {"role": "staff"}, a.auth),
+            lambda org: Request("PATCH", f"{members_path(org)}/{a.id}", {"role": "staff"}, b.auth),
+        )
+    else:
+        ok = 204
+        requests = (
+            lambda org: Request("DELETE", f"{members_path(org)}/{b.id}", headers=a.auth),
+            lambda org: Request("DELETE", f"{members_path(org)}/{a.id}", headers=b.auth),
+        )
+
+    def wait_for(sql: str, want, what: str) -> str:
+        deadline = time.monotonic() + 30
+        while True:
+            value = db_sql(sql)
+            if want(value):
+                return value
+            assert time.monotonic() < deadline, what
+            time.sleep(0.2)
+
     for _ in range(3):
-        org_id = checked_id(two_owner_org(local_api, a, b))
+        org_id = checked_id(two_owner_org(patient, a, b))
+        tag = uuid.uuid4().hex
         holder = subprocess.Popen(
             [*shlex.split(os.environ["GATEHOUSE_PSQL"]), "-qAt", "-c",
              f"BEGIN; SELECT 1 FROM organizations WHERE id = '{org_id}' FOR NO KEY UPDATE; "
-             "SELECT pg_sleep(4); COMMIT;"],
+             f"SELECT pg_sleep(60) /* holder {tag} */; COMMIT;"],
             cwd=REPO_ROOT, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         )
         try:
-            deadline = time.monotonic() + 30
-            while db_sql("SELECT count(*) FROM pg_stat_activity WHERE query LIKE '%pg_sleep(4)%' "
-                         "AND state = 'active' AND pid <> pg_backend_pid()") == "0":
-                assert time.monotonic() < deadline, "lock holder never started"
-                time.sleep(0.2)
-            if action == "demote":
-                ok = 200
-                r1, r2 = send_together(
-                    Request("PATCH", f"{members_path(org_id)}/{b.id}", {"role": "staff"}, a.auth),
-                    Request("PATCH", f"{members_path(org_id)}/{a.id}", {"role": "staff"}, b.auth),
-                )
-            else:
-                ok = 204
-                r1, r2 = send_together(
-                    Request("DELETE", f"{members_path(org_id)}/{b.id}", headers=a.auth),
-                    Request("DELETE", f"{members_path(org_id)}/{a.id}", headers=b.auth),
-                )
+            holder_pid = wait_for(
+                f"SELECT pid FROM pg_stat_activity WHERE query LIKE '%holder {tag}%' "
+                "AND state = 'active' AND pid <> pg_backend_pid()",
+                lambda v: v.isdigit(), "lock holder never started")
+            with ThreadPoolExecutor(1) as pool:
+                pending = pool.submit(patient.send_together, requests[0](org_id),
+                                      requests[1](org_id))
+                # Only the first waiter is blocked by the holder itself; the second queues
+                # behind the first waiter's tuple lock. Count every blocked backend.
+                wait_for(
+                    f"SELECT count(*) FROM pg_stat_activity WHERE pid <> {int(holder_pid)} "
+                    "AND cardinality(pg_blocking_pids(pid)) > 0",
+                    lambda v: v == "2", "both requests never queued on the org row")
+                db_sql(f"SELECT pg_cancel_backend({int(holder_pid)})")
+                r1, r2 = pending.result(timeout=90)
         finally:
+            if holder.poll() is None:
+                db_sql(f"SELECT pg_cancel_backend(pid) FROM pg_stat_activity "
+                       f"WHERE query LIKE '%holder {tag}%' AND pid <> pg_backend_pid()")
             holder.wait(timeout=60)
-        assert sorted([r1.status, r2.status]) == [ok, 409]
+        assert sorted([r1.status or 0, r2.status or 0]) == [ok, 409]
         assert (r1 if r1.status == 409 else r2).json()["error"]["code"] == "last_owner"
-        assert_one_owner_left(local_api, a, b, org_id)
+        assert_one_owner_left(patient, a, b, org_id)

@@ -436,3 +436,11 @@ def test_db_assisted_success_rechecks_the_block_after_verifying(local_api, user,
     assert_rate_limited(reply)
     assert _rows(db_sql, user.email) == 10  # the refused success recorded nothing
     assert int(db_sql(f"SELECT count(*) FROM sessions WHERE user_id = '{uid}'")) == sessions_before
+
+
+def test_oversized_passwords_never_block_the_account(local_api, user):
+    """Security audit 11: a password over 1,024 characters is the same 401 but is not recorded,
+    so twelve of them do not lock the account."""
+    for _ in range(12):
+        assert_error(login(local_api, user.email, "x" * 1025), 401, "unauthenticated")
+    assert login(local_api, user.email, PASSWORD).status == 200

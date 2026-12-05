@@ -149,6 +149,13 @@ _PRUNE_ATTEMPTS = """
 DELETE FROM login_attempts
 WHERE email_key = %s AND attempted_at <= %s - make_interval(secs => %s)
 """
+# Expired rows of any key, a bounded batch per recorded failure (audit 11): keys that are never
+# tried again cannot grow the table without bound. SKIP LOCKED: concurrent sweeps never wait.
+_PRUNE_ANY_EXPIRED = """
+DELETE FROM login_attempts WHERE id IN (
+    SELECT id FROM login_attempts WHERE attempted_at <= %s - make_interval(secs => %s)
+    LIMIT 200 FOR UPDATE SKIP LOCKED)
+"""
 _RECORD_FAILURE = "INSERT INTO login_attempts (email_key, attempted_at) VALUES (%s, %s)"
 _USER_BY_KEY = """
 SELECT id, email, name, created_at, password_hash FROM users WHERE email_normalized = %s
@@ -207,6 +214,7 @@ async def _record_mismatch(conn, key: str) -> ApiError:
         if is_blocked(len(remaining)):
             return _rate_limited(remaining)
         await conn.execute(_RECORD_FAILURE, (key, clock))
+        await conn.execute(_PRUNE_ANY_EXPIRED, (clock, LOGIN_WINDOW_SECONDS))
     return unauthenticated()
 
 
@@ -224,16 +232,19 @@ async def login(request: Request) -> JSONResponse:
     async with pool.connection() as conn:
         user_row = await _precheck(conn, key)
 
+    # An oversized password cannot match any stored hash: the same 401, without hashing and
+    # without recording an attempt, so it can never contribute to a block (audit 11).
+    if len(body.password) > MAX_PASSWORD_LENGTH:
+        raise unauthenticated()
+
     # Exactly one argon2 verification per attempt, with or without an account, outside any
-    # transaction and without a pooled connection. An oversized password cannot match any
-    # stored hash: it is a mismatch without hashing.
+    # transaction and without a pooled connection.
     limiter = request.app.state.hash_limiter
-    matched = False
-    if len(body.password) <= MAX_PASSWORD_LENGTH:
-        if user_row is None:
-            await verify_password(request.app.state.dummy_password_hash, body.password, limiter)
-        else:
-            matched = await verify_password(user_row[4], body.password, limiter)
+    if user_row is None:
+        await verify_password(request.app.state.dummy_password_hash, body.password, limiter)
+        matched = False
+    else:
+        matched = await verify_password(user_row[4], body.password, limiter)
 
     if not matched:
         async with pool.connection() as conn:

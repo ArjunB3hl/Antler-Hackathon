@@ -127,3 +127,72 @@ def test_unparseable_url_is_none():
 
 def test_module_does_not_import_the_driver_at_import_time():
     assert "psycopg" not in vars(delivery)
+
+
+def _no_connect(*args, **kwargs):
+    pytest.fail("no connection may be made")
+
+
+def test_nxdomain_at_delivery_fails_closed_without_connecting(monkeypatch):
+    def nxdomain(host, port):
+        raise OSError("no such name")
+    monkeypatch.setattr(urlpolicy, "_getaddrinfo", nxdomain)
+    monkeypatch.setattr(delivery, "_connect", _no_connect)
+    assert send_once("https://gone.example/h", SECRET, "{}", ()) is None
+    assert send_once("https://gone.example/h", SECRET, "{}", ("gone.example",)) is None
+
+
+def test_resolver_timeout_at_delivery_fails_closed_without_connecting(monkeypatch):
+    def slow(host, port):
+        time.sleep(3.0)
+        return [ipaddress.ip_address("93.184.215.14")]
+    monkeypatch.setattr(urlpolicy, "_getaddrinfo", slow)
+    monkeypatch.setattr(urlpolicy, "RESOLVE_TIMEOUT_SECONDS", 0.2)
+    monkeypatch.setattr(delivery, "_connect", _no_connect)
+    real = urlpolicy.resolve_with_timeout
+    monkeypatch.setattr(urlpolicy, "resolve_with_timeout", lambda h, p: real(h, p, timeout=0.2))
+    started = time.monotonic()
+    assert send_once("https://slow.example/h", SECRET, "{}", ()) is None
+    assert time.monotonic() - started < 2.0
+
+
+def test_public_at_registration_private_at_delivery_is_never_connected(receiver, monkeypatch):
+    import asyncio
+    monkeypatch.setattr(urlpolicy, "_getaddrinfo", lambda h, p: [ipaddress.ip_address("93.184.215.14")])
+    verdict = asyncio.run(urlpolicy.evaluate_for_registration(f"http://flip.example:{receiver.port}/h", ()))
+    assert verdict.verdict is urlpolicy.Verdict.PERMITTED
+    monkeypatch.setattr(urlpolicy, "_getaddrinfo", lambda h, p: [ipaddress.ip_address("127.0.0.1")])
+    monkeypatch.setattr(delivery, "_connect", _no_connect)
+    assert send_once(f"http://flip.example:{receiver.port}/h", SECRET, "{}", ()) is None
+    assert receiver.requests == []
+
+
+def test_https_connects_to_the_vetted_ip_with_the_original_tls_hostname(receiver, monkeypatch):
+    seen = {}
+
+    class FakeContext:
+        def wrap_socket(self, sock, server_hostname):
+            seen["peer"] = sock.getpeername()[:2]
+            seen["server_hostname"] = server_hostname
+            return sock  # stay plain so the local receiver can answer
+
+    lookups = []
+
+    def resolver(host, port):
+        lookups.append((host, port))
+        return [ipaddress.ip_address("127.0.0.1")]
+    monkeypatch.setattr(urlpolicy, "_getaddrinfo", resolver)
+    monkeypatch.setattr(delivery.ssl, "create_default_context", lambda: FakeContext())
+    url = f"https://hooks.receiver.test:{receiver.port}/tls"
+    assert send_once(url, SECRET, '{"id":"e"}', ("hooks.receiver.test",)) == 200
+    assert seen == {"peer": ("127.0.0.1", receiver.port), "server_hostname": "hooks.receiver.test"}
+    assert lookups == [("hooks.receiver.test", receiver.port)], "one lookup, then connect to its vetted answer"
+    [req] = receiver.for_path("/tls")
+    assert req.headers["Host"] == f"hooks.receiver.test:{receiver.port}"
+
+
+def test_real_tls_context_verifies_certificates(monkeypatch):
+    # The production context checks hostnames and certificates (no verification shortcuts).
+    import ssl
+    context = ssl.create_default_context()
+    assert context.check_hostname and context.verify_mode == ssl.CERT_REQUIRED

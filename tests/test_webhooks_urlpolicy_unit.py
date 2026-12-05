@@ -9,7 +9,8 @@ import pytest
 
 from app.webhooks import urlpolicy
 from app.webhooks.urlpolicy import (
-    UrlRejected, check_registration_url, is_allowed_host, is_blocked_address, parse_webhook_url,
+    UrlRejected, Verdict, evaluate_for_delivery, evaluate_for_registration, is_allowed_host,
+    is_blocked_address, parse_webhook_url,
 )
 
 BLOCKED = [
@@ -79,62 +80,87 @@ def test_allow_list_is_exact_and_case_insensitive():
     assert not is_allowed_host("sub.receiver.test", allowed)
 
 
-def _check(url, allowed=()):
-    return asyncio.run(check_registration_url(url, allowed))
+def _register(url, allowed=()):
+    return asyncio.run(evaluate_for_registration(url, allowed))
+
+
+def _answers(*texts):
+    return lambda host, port: [ipaddress.ip_address(t) for t in texts]
+
+
+def _nxdomain(host, port):
+    raise OSError("no such name")
 
 
 @pytest.mark.parametrize("url", [
     "http://127.0.0.1/", "http://[::1]/", "http://[::ffff:127.0.0.1]/", "http://169.254.169.254/latest",
     "http://2130706433/", "http://0x7f.1/", "http://0.0.0.0:8080/", "http://100.64.0.1/", "http://[fd00:ec2::254]/",
 ])
-def test_registration_rejects_blocked_literals_without_dns(url, monkeypatch):
+def test_forbidden_literals_need_no_dns(url, monkeypatch):
     monkeypatch.setattr(urlpolicy, "_getaddrinfo", lambda *a: pytest.fail("no DNS for literals"))
-    with pytest.raises(UrlRejected):
-        _check(url)
+    assert _register(url).verdict is Verdict.FORBIDDEN
+    assert evaluate_for_delivery(url, ()).verdict is Verdict.FORBIDDEN
 
 
-def test_registration_rejects_a_name_if_any_address_is_blocked(monkeypatch):
-    answer = [ipaddress.ip_address("93.184.215.14"), ipaddress.ip_address("10.0.0.5")]
-    monkeypatch.setattr(urlpolicy, "_getaddrinfo", lambda host, port: answer)
-    with pytest.raises(UrlRejected):
-        _check("https://mixed.example/hook")
+@pytest.mark.parametrize("url", ["ftp://example.com/", "http://u:p@example.com/", "not a url"])
+def test_bad_syntax_is_forbidden_with_a_reason(url):
+    result = _register(url)
+    assert result.verdict is Verdict.FORBIDDEN and result.reason and url not in result.reason
 
 
-def test_registration_accepts_a_name_with_only_global_addresses(monkeypatch):
-    monkeypatch.setattr(urlpolicy, "_getaddrinfo", lambda host, port: [ipaddress.ip_address("93.184.215.14")])
-    assert _check("https://public.example/hook").host == "public.example"
+def test_any_forbidden_answer_forbids_the_name(monkeypatch):
+    monkeypatch.setattr(urlpolicy, "_getaddrinfo", _answers("93.184.215.14", "10.0.0.5"))
+    assert _register("https://mixed.example/hook").verdict is Verdict.FORBIDDEN
+    assert evaluate_for_delivery("https://mixed.example/hook", ()).verdict is Verdict.FORBIDDEN
 
 
-def test_registration_accepts_a_name_that_does_not_resolve(monkeypatch):
-    def fail(host, port):
-        raise OSError("no such name")
-    monkeypatch.setattr(urlpolicy, "_getaddrinfo", fail)
-    assert _check("https://nowhere.invalid/hook").host == "nowhere.invalid"
+def test_only_global_answers_permit_the_name_with_its_addresses(monkeypatch):
+    monkeypatch.setattr(urlpolicy, "_getaddrinfo", _answers("93.184.215.14", "2606:4700::1"))
+    assert _register("https://public.example/hook").verdict is Verdict.PERMITTED
+    result = evaluate_for_delivery("https://public.example/hook", ())
+    assert result.verdict is Verdict.PERMITTED
+    assert [str(a) for a in result.addresses] == ["93.184.215.14", "2606:4700::1"]
 
 
-def test_allow_listed_host_skips_the_address_check(monkeypatch):
-    monkeypatch.setattr(urlpolicy, "_getaddrinfo", lambda host, port: [ipaddress.ip_address("127.0.0.1")])
-    assert _check("http://Receiver.Test:9000/hook", ("receiver.test",)).port == 9000
-    with pytest.raises(UrlRejected):
-        _check("http://receiver.test.evil:9000/hook", ("receiver.test",))
+def test_nxdomain_is_unverified_at_registration_and_delivery(monkeypatch):
+    monkeypatch.setattr(urlpolicy, "_getaddrinfo", _nxdomain)
+    assert _register("https://nowhere.invalid/hook").verdict is Verdict.UNVERIFIED
+    result = evaluate_for_delivery("https://nowhere.invalid/hook", ())
+    assert result.verdict is Verdict.UNVERIFIED and result.addresses == ()
 
 
-def test_allow_list_does_not_exempt_syntax_rules():
-    with pytest.raises(UrlRejected):
-        _check("ftp://receiver.test/hook", ("receiver.test",))
-    with pytest.raises(UrlRejected):
-        _check("http://u:p@receiver.test/hook", ("receiver.test",))
-
-
-def test_slow_resolver_times_out_and_is_treated_as_unresolved(monkeypatch):
+def test_resolver_timeout_is_unverified_and_bounded(monkeypatch):
     import time
 
     def slow(host, port):
-        time.sleep(1.0)
-        return [ipaddress.ip_address("127.0.0.1")]
+        time.sleep(3.0)
+        return [ipaddress.ip_address("93.184.215.14")]
     monkeypatch.setattr(urlpolicy, "_getaddrinfo", slow)
+    started = time.monotonic()
+    with pytest.raises(urlpolicy.ResolutionFailed):
+        asyncio.run(urlpolicy.resolve_host("slow.example", 443, timeout=0.2))
+    with pytest.raises(urlpolicy.ResolutionFailed):
+        urlpolicy.resolve_with_timeout("slow.example", 443, timeout=0.2)
+    assert time.monotonic() - started < 2.0
 
-    async def run():
-        with pytest.raises(urlpolicy.ResolutionFailed):
-            await urlpolicy.resolve_host("slow.example", 80, timeout=0.1)
-    asyncio.run(run())
+
+def test_registration_verdict_is_not_reused_at_delivery(monkeypatch):
+    # Public when registering, private when delivering (DNS rebinding): delivery forbids it.
+    monkeypatch.setattr(urlpolicy, "_getaddrinfo", _answers("93.184.215.14"))
+    assert _register("https://rebind.example/hook").verdict is Verdict.PERMITTED
+    monkeypatch.setattr(urlpolicy, "_getaddrinfo", _answers("127.0.0.1"))
+    assert evaluate_for_delivery("https://rebind.example/hook", ()).verdict is Verdict.FORBIDDEN
+
+
+def test_allow_listed_host_is_permitted(monkeypatch):
+    monkeypatch.setattr(urlpolicy, "_getaddrinfo", lambda *a: pytest.fail("registration needs no DNS"))
+    assert _register("http://Receiver.Test:9000/hook", ("receiver.test",)).verdict is Verdict.PERMITTED
+    monkeypatch.setattr(urlpolicy, "_getaddrinfo", _answers("127.0.0.1"))
+    result = evaluate_for_delivery("http://Receiver.Test:9000/hook", ("receiver.test",))
+    assert result.verdict is Verdict.PERMITTED and [str(a) for a in result.addresses] == ["127.0.0.1"]
+    assert _register("http://receiver.test.evil:9000/hook", ("receiver.test",)).verdict is Verdict.FORBIDDEN
+
+
+def test_allow_list_does_not_exempt_syntax_rules():
+    assert _register("ftp://receiver.test/hook", ("receiver.test",)).verdict is Verdict.FORBIDDEN
+    assert _register("http://u:p@receiver.test/hook", ("receiver.test",)).verdict is Verdict.FORBIDDEN

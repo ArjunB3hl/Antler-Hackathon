@@ -51,22 +51,14 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from app.webhooks.settings import webhook_settings
-from app.webhooks.urlpolicy import (
-    ResolutionFailed,
-    UrlRejected,
-    check_addresses,
-    is_allowed_host,
-    parse_webhook_url,
-    resolve_host_blocking,
-)
+from app.webhooks.urlpolicy import Verdict, evaluate_for_delivery
 
 log = logging.getLogger("gatehouse.webhooks")
 
 MAX_ATTEMPTS = 5
 SEND_TIMEOUT_SECONDS = 5.0
-RESOLVE_TIMEOUT_SECONDS = 2.0
-LEASE_SECONDS = 15  # > resolve + send budget, so a live send never loses its lease
-CLAIM_BATCH = 10
+LEASE_SECONDS = 15  # > resolve (2 s) + send (5 s) budget, so a live send never loses its lease
+MAX_IN_FLIGHT = 16  # sends per worker process at once; also the sender thread count
 IDLE_POLL_SECONDS = 0.2
 MAX_ERROR_BACKOFF_SECONDS = 10.0
 MAX_RESPONSE_BYTES = 4096
@@ -98,15 +90,11 @@ class _PinnedConnection(http.client.HTTPConnection):
         raise http.client.NotConnected()
 
 
-_RESOLVER = ThreadPoolExecutor(max_workers=4, thread_name_prefix="webhook-resolve")
-
-
-def _resolve_with_timeout(host: str, port: int) -> list:
-    future = _RESOLVER.submit(resolve_host_blocking, host, port)
-    try:
-        return future.result(timeout=RESOLVE_TIMEOUT_SECONDS)
-    except TimeoutError:
-        raise ResolutionFailed() from None
+def _wrap_tls(sock: socket.socket, server_hostname: str, timeout: float) -> socket.socket:
+    """TLS over the already-connected socket: SNI and certificate check use the URL's hostname."""
+    context = ssl.create_default_context()
+    sock.settimeout(timeout)
+    return context.wrap_socket(sock, server_hostname=server_hostname)
 
 
 def _connect(addresses: list, port: int, deadline: float) -> socket.socket:
@@ -132,23 +120,19 @@ def send_once(url: str, secret: str, body: str, allowed_hosts: tuple[str, ...],
               timeout: float = SEND_TIMEOUT_SECONDS) -> int | None:
     """Make ONE attempt. Returns the response status code, or None when there was no response.
 
-    The URL policy is applied to every address the host resolves to, and the connection is
-    made to the checked address itself (Host header and TLS SNI/verification use the URL's
-    hostname), so a DNS answer cannot change between the check and the connection. A blocked
-    address returns None without sending anything. Never raises.
+    The URL policy is applied afresh (`evaluate_for_delivery`: one bounded resolution, every
+    answer vetted) and the connection is made to a vetted address itself (Host header and TLS
+    SNI/verification use the URL's hostname), so a DNS answer cannot change between the check
+    and the connection. FORBIDDEN or UNVERIFIED (NXDOMAIN, timeout, resolver error) returns
+    None without connecting or sending anything. Never raises.
     """
     try:
-        target = parse_webhook_url(url)
-        if target.literal is not None:
-            addresses = [target.literal]
-        else:
-            addresses = _resolve_with_timeout(target.host, target.port)
-        if not is_allowed_host(target.host, allowed_hosts):
-            check_addresses(addresses)
-    except (UrlRejected, ResolutionFailed):
-        return None
+        result = evaluate_for_delivery(url, allowed_hosts)
     except Exception:
         return None
+    if result.verdict is not Verdict.PERMITTED or result.target is None or not result.addresses:
+        return None  # FORBIDDEN or UNVERIFIED: fail closed, nothing is sent
+    target, addresses = result.target, list(result.addresses)
 
     payload = body.encode("utf-8")
     deadline = time.monotonic() + timeout
@@ -173,9 +157,8 @@ def send_once(url: str, secret: str, body: str, allowed_hosts: tuple[str, ...],
     try:
         sock = _connect(addresses, target.port, deadline)
         if target.scheme == "https":
-            context = ssl.create_default_context()
-            sock.settimeout(max(deadline - time.monotonic(), 0.001))
-            sock = context.wrap_socket(sock, server_hostname=target.host)
+            holder["sock"] = sock
+            sock = _wrap_tls(sock, target.host, max(deadline - time.monotonic(), 0.001))
         holder["sock"] = sock
         if expired.is_set():
             return None
@@ -278,7 +261,7 @@ def outcome_for(status_code: int | None, attempt: int, base: float) -> tuple[str
     return "pending", retry_delay_seconds(attempt, base)
 
 
-async def claim_due(pool: Any, limit: int = CLAIM_BATCH) -> list[Claim]:
+async def claim_due(pool: Any, limit: int) -> list[Claim]:
     async with pool.connection(timeout=5) as conn:
         async with conn.transaction():
             cur = await conn.execute(_CLAIM, (limit,))
@@ -310,7 +293,7 @@ async def close_for_deleted_webhook(pool: Any, claim: Claim) -> None:
 
 # --- the loop ----------------------------------------------------------------------------
 
-_SENDERS = ThreadPoolExecutor(max_workers=CLAIM_BATCH, thread_name_prefix="webhook-send")
+_SENDERS = ThreadPoolExecutor(max_workers=MAX_IN_FLIGHT, thread_name_prefix="webhook-send")
 
 Sender = Callable[[str, str, str, tuple[str, ...]], "int | None"]
 
@@ -327,27 +310,47 @@ async def process(pool: Any, claim: Claim, sender: Sender = send_once) -> None:
     await record_outcome(pool, claim, status_code, settings.retry_base_seconds)
 
 
+async def _process_logged(pool: Any, claim: Claim) -> None:
+    try:
+        await process(pool, claim)
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        # The lease expires and the delivery is claimed again; nothing is lost.
+        log.warning("webhook delivery: recording failed (%s)", type(exc).__name__)
+
+
 async def run_forever(pool_factory: Callable[[], Any]) -> None:
-    """Claim, send and record until cancelled. Never raises anything but CancelledError."""
+    """Claim, send and record until cancelled. Never raises anything but CancelledError.
+
+    Claiming is continuous: a slow send (a 5-second timeout, a slow resolver) occupies one of
+    MAX_IN_FLIGHT slots and never delays other due deliveries. Rows are claimed only when a
+    slot is free, so a lease is never taken for work that would wait.
+    """
     pool = None
     backoff = 0.5
+    in_flight: set[asyncio.Task] = set()
     try:
         while True:
             try:
                 if pool is None:
                     pool = pool_factory()
                     await pool.open(wait=False)
-                claims = await claim_due(pool)
-                if claims:
-                    results = await asyncio.gather(
-                        *(process(pool, c) for c in claims), return_exceptions=True
-                    )
-                    for result in results:
-                        if isinstance(result, Exception):
-                            log.warning("webhook delivery: recording failed (%s)", type(result).__name__)
+                free = MAX_IN_FLIGHT - len(in_flight)
+                claims = await claim_due(pool, free) if free > 0 else []
+                for claim in claims:
+                    task = asyncio.create_task(_process_logged(pool, claim))
+                    in_flight.add(task)
+                    task.add_done_callback(in_flight.discard)
+                backoff = 0.5
+                if claims and len(claims) == free:
+                    if in_flight and len(in_flight) >= MAX_IN_FLIGHT:
+                        await asyncio.wait(in_flight, return_when=asyncio.FIRST_COMPLETED)
+                    continue  # more may be due right now
+                if in_flight:
+                    await asyncio.wait(in_flight, timeout=IDLE_POLL_SECONDS, return_when=asyncio.FIRST_COMPLETED)
                 else:
                     await asyncio.sleep(IDLE_POLL_SECONDS)
-                backoff = 0.5
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
@@ -355,6 +358,8 @@ async def run_forever(pool_factory: Callable[[], Any]) -> None:
                 await asyncio.sleep(backoff)
                 backoff = min(backoff * 2, MAX_ERROR_BACKOFF_SECONDS)
     finally:
+        for task in list(in_flight):
+            task.cancel()
         if pool is not None:
             try:
                 await pool.close()

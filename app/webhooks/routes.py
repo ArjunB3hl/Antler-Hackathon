@@ -27,11 +27,11 @@ from app.auth import authenticate
 from app.errors import ApiError
 from app.http import StrictBody, format_timestamp, read_json_object
 from app.orgs import ANY_ROLE, OWNER, OWNER_ONLY, forbidden, not_found, require_member
+from app.pagination import finish_page, read_page
 from app.validation import is_well_formed_id
 from app.webhooks.events import EVENT_TYPES
-from app.webhooks.paging import finish_page, read_page
 from app.webhooks.settings import webhook_settings
-from app.webhooks.urlpolicy import UrlRejected, check_registration_url
+from app.webhooks.urlpolicy import Verdict, evaluate_for_registration
 
 
 class CreateWebhookBody(StrictBody):
@@ -144,11 +144,12 @@ async def create_webhook(request: Request) -> JSONResponse:
 
     body = await read_json_object(request, CreateWebhookBody)
     event_types = normalize_event_types(body.events)
-    try:
-        # Resolves the host in a worker thread with a short timeout; no connection is held.
-        await check_registration_url(body.url, webhook_settings().allowed_hosts)
-    except UrlRejected as exc:
-        raise _invalid(str(exc)) from None
+    # Resolves the host in a worker thread with a short timeout; no connection is held.
+    # FORBIDDEN is a 400. PERMITTED and UNVERIFIED are accepted; neither is stored, and
+    # delivery vets the URL afresh on every attempt.
+    result = await evaluate_for_registration(body.url, webhook_settings().allowed_hosts)
+    if result.verdict is Verdict.FORBIDDEN:
+        raise _invalid(result.reason)
 
     secret = secrets.token_urlsafe(32)
     async with request.app.state.pool.connection() as conn:
@@ -210,7 +211,7 @@ async def list_attempts(request: Request) -> JSONResponse:
     user = await authenticate(request)
     async with request.app.state.pool.connection() as conn:
         webhook_id = await _load_live_webhook(conn, request, user)
-        scope = f"webhook-attempts:{webhook_id}"
+        scope = f"webhook-deliveries:{webhook_id}"
         page = read_page(request, scope)
         cur = await conn.execute(_LIST_ATTEMPTS, (webhook_id, page.after, page.limit + 1))
         rows = await cur.fetchall()

@@ -30,6 +30,7 @@ Error messages are fixed text: they never echo the URL.
 from __future__ import annotations
 
 import asyncio
+import enum
 import ipaddress
 import re
 import socket
@@ -201,7 +202,24 @@ class ResolutionFailed(Exception):
     """The host did not resolve (no such name, resolver error, or timeout)."""
 
 
-_RESOLVER = ThreadPoolExecutor(max_workers=8, thread_name_prefix="webhook-dns")
+class Verdict(enum.Enum):
+    """The policy's answer for one URL at one moment. Nothing about it is stored or cached."""
+
+    PERMITTED = "permitted"    # every resolved answer vetted global, or the host is allow-listed
+    FORBIDDEN = "forbidden"    # bad syntax or scheme, a forbidden literal, or ANY forbidden answer
+    UNVERIFIED = "unverified"  # the name could not be resolved (NXDOMAIN, timeout, resolver error)
+
+
+@dataclass(frozen=True)
+class PolicyResult:
+    verdict: Verdict
+    target: WebhookUrl | None = None
+    # The vetted addresses to connect to (PERMITTED with resolution only). Empty otherwise.
+    addresses: tuple[IPAddress, ...] = ()
+    reason: str = ""
+
+
+_RESOLVER = ThreadPoolExecutor(max_workers=16, thread_name_prefix="webhook-dns")
 
 
 def _getaddrinfo(host: str, port: int) -> list[IPAddress]:
@@ -220,7 +238,7 @@ def _getaddrinfo(host: str, port: int) -> list[IPAddress]:
 
 
 def resolve_host_blocking(host: str, port: int) -> list[IPAddress]:
-    """Resolve in the calling thread (for delivery threads). Raises ResolutionFailed."""
+    """Resolve in the calling thread, with no timeout of its own. Raises ResolutionFailed."""
     try:
         addresses = _getaddrinfo(host, port)
     except (OSError, UnicodeError, ValueError):
@@ -228,6 +246,16 @@ def resolve_host_blocking(host: str, port: int) -> list[IPAddress]:
     if not addresses:
         raise ResolutionFailed()
     return addresses
+
+
+def resolve_with_timeout(host: str, port: int, timeout: float = RESOLVE_TIMEOUT_SECONDS) -> list[IPAddress]:
+    """Resolve from a plain (non-async) thread, giving up after `timeout`. Raises ResolutionFailed."""
+    future = _RESOLVER.submit(resolve_host_blocking, host, port)
+    try:
+        return future.result(timeout=timeout)
+    except TimeoutError:
+        future.cancel()
+        raise ResolutionFailed() from None
 
 
 async def resolve_host(host: str, port: int, timeout: float = RESOLVE_TIMEOUT_SECONDS) -> list[IPAddress]:
@@ -240,27 +268,69 @@ async def resolve_host(host: str, port: int, timeout: float = RESOLVE_TIMEOUT_SE
         raise ResolutionFailed() from None
 
 
+_FORBIDDEN_ADDRESS = "url must not point to a loopback, private, link-local or metadata address"
+
+
 def check_addresses(addresses: list[IPAddress]) -> None:
     """Raise UrlRejected if ANY address is blocked (a mixed answer is rejected as a whole)."""
     if any(is_blocked_address(a) for a in addresses):
-        raise UrlRejected("url must not point to a loopback, private, link-local or metadata address")
+        raise UrlRejected(_FORBIDDEN_ADDRESS)
 
 
-async def check_registration_url(url: object, allowed_hosts: tuple[str, ...]) -> WebhookUrl:
-    """The registration check: syntax, then (unless the host is allow-listed) every address.
-
-    A host that does not resolve is ACCEPTED here (see docs/decisions/webhooks.md): it cannot
-    reach anything now, and delivery applies this same policy again before connecting.
-    """
-    parsed = parse_webhook_url(url)
-    if is_allowed_host(parsed.host, allowed_hosts):
-        return parsed
-    if parsed.literal is not None:
-        check_addresses([parsed.literal])
-        return parsed
+def _parse(url: object, allowed_hosts) -> tuple[PolicyResult | None, WebhookUrl | None]:
+    """Syntax and literal checks shared by both callers. Returns (final result or None, target)."""
     try:
-        addresses = await resolve_host(parsed.host, parsed.port)
+        target = parse_webhook_url(url)
+    except UrlRejected as exc:
+        return PolicyResult(Verdict.FORBIDDEN, reason=str(exc)), None
+    if target.literal is not None:
+        if not is_allowed_host(target.host, allowed_hosts) and is_blocked_address(target.literal):
+            return PolicyResult(Verdict.FORBIDDEN, target, reason=_FORBIDDEN_ADDRESS), target
+        return PolicyResult(Verdict.PERMITTED, target, (target.literal,)), target
+    return None, target
+
+
+def _judge_answers(target: WebhookUrl, addresses: list[IPAddress], allowed_hosts) -> PolicyResult:
+    if not is_allowed_host(target.host, allowed_hosts) and any(is_blocked_address(a) for a in addresses):
+        return PolicyResult(Verdict.FORBIDDEN, target, reason=_FORBIDDEN_ADDRESS)
+    return PolicyResult(Verdict.PERMITTED, target, tuple(addresses))
+
+
+async def evaluate_for_registration(url: object, allowed_hosts: tuple[str, ...]) -> PolicyResult:
+    """Registration: syntax, then every DNS answer, resolved off the event loop (bounded).
+
+    An allow-listed hostname is PERMITTED without a lookup (its address is not checked).
+    A name that cannot be resolved is UNVERIFIED: the route accepts it (an open product
+    decision; see docs/decisions/webhooks.md), but UNVERIFIED approves nothing: no verdict
+    is stored, and delivery resolves and vets afresh on every attempt, failing closed.
+    """
+    early, target = _parse(url, allowed_hosts)
+    if early is not None:
+        return early
+    assert target is not None
+    if is_allowed_host(target.host, allowed_hosts):
+        return PolicyResult(Verdict.PERMITTED, target)
+    try:
+        addresses = await resolve_host(target.host, target.port)
     except ResolutionFailed:
-        return parsed
-    check_addresses(addresses)
-    return parsed
+        return PolicyResult(Verdict.UNVERIFIED, target)
+    return _judge_answers(target, addresses, allowed_hosts)
+
+
+def evaluate_for_delivery(url: object, allowed_hosts: tuple[str, ...]) -> PolicyResult:
+    """Delivery (runs in a worker thread): ALWAYS a fresh, bounded resolution; vet every answer.
+
+    Only PERMITTED carries addresses, and the caller connects to those exact addresses, so
+    no second lookup happens between vetting and connecting. UNVERIFIED and FORBIDDEN send
+    nothing (fail closed). An allow-listed hostname is resolved too (to have an address to
+    connect to) but its answers are not vetted.
+    """
+    early, target = _parse(url, allowed_hosts)
+    if early is not None:
+        return early
+    assert target is not None
+    try:
+        addresses = resolve_with_timeout(target.host, target.port)
+    except ResolutionFailed:
+        return PolicyResult(Verdict.UNVERIFIED, target)
+    return _judge_answers(target, addresses, allowed_hosts)

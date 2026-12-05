@@ -123,6 +123,7 @@ async def _promote(
         org_id=org_id,
         event_type=WAITLIST_PROMOTED,
         data={"order": order_json(order_row, items), "ticket_type_id": ticket_type_id},
+        ticketing_event_id=event_id,
     )
 
 

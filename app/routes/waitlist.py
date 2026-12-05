@@ -15,7 +15,6 @@ makes a type look sold out. Leave runs under the same two locks.
 
 from __future__ import annotations
 
-import inspect
 import uuid
 
 from starlette.requests import Request
@@ -68,25 +67,12 @@ async def _lock_event_and_type(conn, event_id: str, tt_id: str):
     return event[0], tt[0]
 
 
-# The orders area is changing this helper to (pool, event_id, ticket_type_ids) (one event per
-# expiry transaction). Call it by keyword with whichever parameters the merged version has,
-# so the merge of either side keeps joins working.
-_EXPIRY_TAKES_EVENT = "event_id" in inspect.signature(expire_overdue_holds).parameters
-
-
-async def _expire_overdue(pool, event_id: str, tt_id: str) -> None:
-    if _EXPIRY_TAKES_EVENT:
-        await expire_overdue_holds(pool, event_id=event_id, ticket_type_ids=[tt_id])
-    else:
-        await expire_overdue_holds(pool, ticket_type_ids=[tt_id])
-
-
 async def join_waitlist(request: Request) -> JSONResponse:
     user = await authenticate(request)
     event_id, tt_id = _ids(request)
     pool = request.app.state.pool
     await _require_published_type(pool, event_id, tt_id)
-    await _expire_overdue(pool, event_id, tt_id)
+    await expire_overdue_holds(pool, event_id=event_id, ticket_type_ids=[tt_id])
 
     async def work(conn) -> int:
         async with conn.transaction():

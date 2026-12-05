@@ -76,8 +76,8 @@ def test_refund_never_exposes_codes(local_api, setup):
     shop, _tt, _buyer, data = setup
     reply = refund(local_api, shop, data["order"]["id"], ids(data)[:1])
     assert reply.status == 201
-    for t in data["tickets"]:
-        assert t["code"].encode() not in reply.body
+    leaked = sum(t["code"].encode() in reply.body for t in data["tickets"])
+    assert leaked == 0  # a count only: pytest must never print a ticket code
 
 
 def test_free_ticket_refund_is_zero_and_writes_ledger_entry(local_api):
@@ -365,3 +365,30 @@ def test_foreign_and_unknown_orders_give_identical_404s_even_with_a_used_key(loc
     assert other_order["order"]["id"].encode() not in foreign.body
     assert ledger(shop.org_id)[1:] == (1500, 1)
     assert ledger(other.org_id)[1:] == (0, 0)
+
+
+@pytest.mark.parametrize("iteration", range(5))
+def test_refund_racing_check_in_has_exactly_one_winner(local_api, iteration):
+    """Refund and check-in lock the ticket row the same way: one wins, the other gets its 409."""
+    shop = new_shop(local_api)
+    tt = shop.ticket_type(5, price=300)
+    shop.publish()
+    data = paid_order(local_api, register(local_api), shop.event_id, [line(tt, 1)])
+    ticket = data["tickets"][0]
+    reqs = [
+        Request("POST", f"/api/orgs/{shop.org_id}/orders/{data['order']['id']}/refunds",
+                {"ticket_ids": [ticket["id"]]}, shop.owner.auth(uuid.uuid4().hex)),
+        Request("POST", f"/api/orgs/{shop.org_id}/events/{shop.event_id}/check-in",
+                {"code": ticket["code"]}, shop.owner.auth()),
+    ]
+    if iteration % 2:
+        reqs.reverse()
+    replies = {r.path.rsplit("/", 1)[-1]: rep for r, rep in zip(reqs, send_many(local_api, reqs))}
+    refund_reply, checkin_reply = replies["refunds"], replies["check-in"]
+    if refund_reply.status == 201:
+        assert_error(checkin_reply, 409, "ticket_void")
+        assert shop.remaining(tt) == 5
+    else:
+        assert checkin_reply.status == 200
+        assert_error(refund_reply, 409, "ticket_checked_in")
+        assert shop.remaining(tt) == 4

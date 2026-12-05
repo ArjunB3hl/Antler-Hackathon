@@ -3,17 +3,22 @@
 Branch `area-refunds-waitlist`. Spec: "API: refunds, ledger and waitlist" (refunds and waitlist;
 the ledger read route belongs to the orders area) and "Cancelling an event".
 
-## Refunds — `POST /api/orgs/{orgId}/orders/{orderId}/refunds` (owner)
+## Refunds — `POST /api/orgs/{orgId}/orders/{orderId}/refunds` (owner, or lead of the order's event)
 
 Files: `app/routes/refunds.py` (handler order and idempotency), `app/refunds.py` (the refund
 transaction, `refund_json`), `app/migrations/0009_refunds.sql` (`refunds` table).
 
-Handler order: 401 -> caller's current membership (404) -> order of an event of this org (404)
--> owner (403) -> replay of a stored record with the same fingerprint -> held 400s -> one
-transaction. A replay is never served before authorization (REFUND-REPLAY).
+Handler order (Addendum A): 401 -> caller's current membership (404) -> order of an event of
+this org (404) -> caller covers the order's event (else the same 404) -> org owner or lead of
+the event (403) -> held 400s -> one transaction. Steps 2-5 run in one read-only REPEATABLE
+READ snapshot. No idempotency record is read before the transaction
+(REFUND-REPLAY, MON-REFUND-REPLAY-TOCTOU): a replay is served only after the locked re-checks.
 
 The transaction, under `with_deadlock_retry`: advisory lock on (caller, key) -> membership
-`FOR SHARE` -> idempotency record re-checked -> event `FOR SHARE` -> order `FOR NO KEY UPDATE`
+`FOR SHARE` (role re-read) -> event `FOR SHARE` with its `team_id` read under the lock
+(`app.refunds.lock_event_of_order`) -> scope re-checked (`load_scope` +
+`app.refunds.refund_denial`, 404/403) -> idempotency record looked up (same fingerprint ->
+stored response verbatim; else remember a conflict) -> order `FOR NO KEY UPDATE`
 -> 400 for any id that is not a ticket of this order -> 409 `idempotency_conflict` ->
 409 `invalid_order_state` -> ticket types `FOR NO KEY UPDATE` ascending -> tickets
 `FOR NO KEY UPDATE` ascending, statuses re-read from the locked rows -> 409 `already_refunded`
@@ -67,8 +72,9 @@ Files: `app/waitlist.py` (release hook, positions), `app/routes/waitlist.py`,
 
 Files: `app/routes/event_cancel.py`, `app/event_cancel.py` (`cancel_event_cascade`).
 
-401 → membership 404 → event of this org 404 → owner 403 → one transaction: membership
-`FOR SHARE`, event `FOR NO KEY UPDATE`, already cancelled → 409 `event_cancelled`, then the
+401 → membership 404 → event of this org 404 → caller covers the event (else the same 404,
+Addendum A) → owner 403 (`cancel_denial`) → one transaction: membership `FOR SHARE`, event
+`FOR NO KEY UPDATE` with its `team_id`, the denial re-checked, already cancelled → 409 `event_cancelled`, then the
 cascade: lock the event's orders (ascending id) and ticket types (ascending id); then fresh
 set-based statements keyed by the event: void every non-void ticket (checked-in and
 complimentary included) returning per-order sums; `paid`/`partially_refunded` → `refunded`;
@@ -76,6 +82,22 @@ one `refund` ledger entry per such order for the tickets voided now with amount 
 `pending` → `cancelled`; `sold = held = 0` without the release hook; waitlist entries deleted;
 event `cancelled`; `order.refunded` per refunded order, then `event.cancelled`. Constant
 statement count except `record_event`, which runs once per refunded order.
+
+## Addendum A (teams) in this area
+
+- Scope comes from `app.teams.load_scope` (owner, covered teams, led teams); the decision for a
+  refund lives in one function, `app.refunds.refund_denial`, and for cancel in
+  `app.routes.event_cancel.cancel_denial`.
+- Refund: owner, or a lead of the order's event's team or of an ancestor team. A caller who
+  does not cover the event gets the same 404 as an unknown order; one who covers it without
+  leading it (staff in no team, a plain team member, any lead on an unassigned event) → 403.
+- Event cancel stays owner-only: covering staff → 403, non-covering staff → 404.
+- Waitlist routes are unchanged (any signed-in user).
+- Producers pass `ticketing_event_id` to every `record_event` (refund 1, promotion 1,
+  cancel 2; `tests/test_refunds_waitlist_producers_unit.py`). The webhooks area does not store
+  that column yet; the DB check in `test_refunds_waitlist_teams.py` skips until it does.
+- Tests: `tests/test_refunds_waitlist_teams.py` (tree R > C plus S; E in C; one unassigned
+  event).
 
 ## Not built / open
 

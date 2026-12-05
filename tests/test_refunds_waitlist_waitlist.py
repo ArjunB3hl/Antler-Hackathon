@@ -181,3 +181,59 @@ def test_join_racing_a_release_never_leaves_a_waiter_beside_free_stock(local_api
         else:
             assert_error(join_reply, 409, "not_sold_out")
             assert shop.remaining(tt) == 1
+
+
+# --- the release hook on order cancel and expiry (wired by the orders area) -------------------
+
+
+def _pending_shop(api, price: int = 600):
+    """A 1-unit priced type held by one pending order; returns (shop, tt, holder, order id)."""
+    shop = new_shop(api)
+    tt = shop.ticket_type(1, price=price)
+    shop.publish()
+    holder = register(api)
+    reply = create_order(api, holder, shop.event_id, [line(tt)])
+    assert reply.status == 201
+    return shop, tt, holder, reply.json()["order"]["id"]
+
+
+def _my_orders(api, user) -> list[dict]:
+    reply = api.send(Request("GET", "/api/me/orders", headers=user.auth()))
+    assert reply.status == 200
+    return reply.json()["items"]
+
+
+def test_order_cancel_promotes_and_the_chain_continues(local_api):
+    shop, tt, holder, order_id = _pending_shop(local_api)
+    w1, w2 = register(local_api), register(local_api)
+    assert join(local_api, shop, tt, w1).json() == {"position": 1}
+    assert join(local_api, shop, tt, w2).json() == {"position": 2}
+    reply = local_api.send(Request("POST", f"/api/orders/{order_id}/cancel", headers=holder.auth()))
+    assert reply.status == 200
+    (promoted,) = _my_orders(local_api, w1)
+    assert promoted["status"] == "pending" and promoted["total_cents"] == 600
+    assert position(local_api, shop, tt, w2).json() == {"position": 1}
+    assert shop.remaining(tt) == 0
+    # The promoted user cancels: the next one in line is promoted.
+    reply = local_api.send(Request("POST", f"/api/orders/{promoted['id']}/cancel", headers=w1.auth()))
+    assert reply.status == 200
+    (second,) = _my_orders(local_api, w2)
+    assert second["status"] == "pending"
+    assert_error(position(local_api, shop, tt, w2), 404, "not_found")
+    # Nobody waits now: the next release goes back on sale.
+    assert local_api.send(Request("POST", f"/api/orders/{second['id']}/cancel", headers=w2.auth())).status == 200
+    assert shop.remaining(tt) == 1
+
+
+def test_db_assisted_expiry_promotes_before_a_public_buyer(local_api):
+    from tests.refunds_waitlist_support import psql, checked
+    shop, tt, _holder, order_id = _pending_shop(local_api)
+    w = register(local_api)
+    assert join(local_api, shop, tt, w).status == 201
+    psql(f"UPDATE orders SET expires_at = now() - interval '1 second' WHERE id = '{checked(order_id)}'")
+    # A public order on the type expires the overdue hold first; the unit goes to the waiter.
+    assert_error(create_order(local_api, register(local_api), shop.event_id, [line(tt)]), 409, "sold_out")
+    (promoted,) = _my_orders(local_api, w)
+    assert promoted["status"] == "pending"
+    assert psql(f"SELECT status FROM orders WHERE id = '{checked(order_id)}'") == "expired"
+    assert counters(tt) == (0, 1)

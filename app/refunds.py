@@ -3,7 +3,7 @@
 `refund_tickets` runs inside the caller's transaction and does every step of a refund:
 
 Lock order (the global rule): idempotency advisory lock (caller) -> membership row (caller)
--> event row FOR SHARE -> order row FOR NO KEY UPDATE -> ticket-type rows FOR NO KEY UPDATE
+-> event row FOR SHARE (caller, `lock_event_of_order`) -> order row FOR NO KEY UPDATE -> ticket-type rows FOR NO KEY UPDATE
 in ascending id -> ticket rows FOR NO KEY UPDATE in ascending id. Ticket statuses are read
 again from the locked rows, and the void is written with `AND status = 'valid'`, so a refund
 racing another refund or a check-in of the same ticket has exactly one winner.
@@ -37,7 +37,8 @@ from psycopg import AsyncConnection
 from app.errors import ApiError
 from app.http import format_timestamp
 from app.orders import ITEMS_OF_ORDER, ORDER_COLUMNS, order_json
-from app.orgs import not_found
+from app.orgs import forbidden, not_found
+from app.teams import TeamScope
 from app.waitlist import on_inventory_released
 from app.webhooks.events import ORDER_REFUNDED, record_event
 
@@ -63,7 +64,7 @@ def _invalid_tickets() -> ApiError:
 
 
 _LOCK_EVENT_OF_ORDER = """
-SELECT e.id, e.org_id FROM events e
+SELECT e.team_id FROM events e
 WHERE e.id = (SELECT o.event_id FROM orders o WHERE o.id = %s) AND e.org_id = %s
 FOR SHARE
 """
@@ -109,6 +110,31 @@ def _state_checks(order_row: tuple, statuses: list[str]) -> ApiError | None:
     return None
 
 
+def refund_denial(scope: TeamScope, team_id: str | None) -> ApiError | None:
+    """The ONE place a refund's scope is decided (Addendum A, contract T4/T5).
+
+    The org owner, or a caller who LEADS the order's event now. A caller who does not cover
+    the event gets the same 404 as an unknown order; one who covers it without leading it
+    (staff in no team, a team member, a lead of an unassigned event) gets 403.
+    """
+    if not scope.covers(team_id):
+        return not_found()
+    if not scope.leads(team_id):
+        return forbidden()
+    return None
+
+
+async def lock_event_of_order(conn: AsyncConnection, order_id: str, org_id: str) -> str | None:
+    """Inside a transaction: the order's event FOR SHARE (blocks a concurrent event cancel until
+    this commits); returns its team_id, read under the lock. 404 if the order is not an order
+    for an event of this org."""
+    cur = await conn.execute(_LOCK_EVENT_OF_ORDER, (order_id, org_id))
+    row = await cur.fetchone()
+    if row is None:
+        raise not_found()
+    return row[0]
+
+
 async def refund_tickets(
     conn: AsyncConnection,
     *,
@@ -117,14 +143,11 @@ async def refund_tickets(
     ticket_ids: list[str],
     conflict: ApiError | None,
 ) -> dict[str, Any]:
-    """Inside a transaction, after the caller's idempotency lock and membership check.
+    """Inside a transaction, after the caller's idempotency lock, membership check, the event
+    lock (`lock_event_of_order`) and the scope check (`refund_denial`).
 
     Returns `{"refund": ..., "order": ...}`. Raises ApiError (404, 400, 409) before writing.
     """
-    # Event (shared: blocks a concurrent event cancel until this commits), then the order.
-    cur = await conn.execute(_LOCK_EVENT_OF_ORDER, (order_id, org_id))
-    if await cur.fetchone() is None:
-        raise not_found()
     cur = await conn.execute(_LOCK_ORDER, (order_id,))
     order_row = await cur.fetchone()
     if order_row is None:
@@ -179,5 +202,8 @@ async def refund_tickets(
     cur = await conn.execute(ITEMS_OF_ORDER, (order_id,))
     items = await cur.fetchall()
     payload = {"refund": refund_json(refund_row), "order": order_json(order_row, items)}
-    await record_event(conn, org_id=org_id, event_type=ORDER_REFUNDED, data=payload)
+    await record_event(
+        conn, org_id=org_id, event_type=ORDER_REFUNDED, data=payload,
+        ticketing_event_id=order_row[2],  # ORDER_COLUMNS: id, user_id, event_id, ...
+    )
     return payload

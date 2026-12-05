@@ -211,6 +211,13 @@ def test_event_cancelled_with_its_refunds(setup):
     assert reply.status == 200
     refunded = expect(s, "order.refunded")
     assert refunded[0]["data"]["order"]["id"] == data["order"]["id"]
+    # Arjun, 15:45 ET: the cancel path sends the same {refund, order} as a direct refund.
+    assert set(refunded[0]["data"]) == {"refund", "order"}
+    refund = refunded[0]["data"]["refund"]
+    assert refund["order_id"] == data["order"]["id"]
+    assert refund["amount_cents"] == data["order"]["total_cents"]
+    assert sorted(refund["ticket_ids"]) == sorted(t["id"] for t in data["tickets"])
+    assert refunded[0]["data"]["order"]["status"] == "refunded"
     cancelled = expect(s, "event.cancelled")
     assert cancelled[0]["data"]["event"]["id"] == s.event_id
 

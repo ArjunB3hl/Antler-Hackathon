@@ -528,3 +528,109 @@ def test_two_transfers_of_one_ticket_have_exactly_one_winner(api):
         winner_email = first if a.status == 200 else second
         item = attendee(api, ev, held.id)
         assert (item["holder_email"], item["transfer_count"], item["status"]) == (winner_email, 1, "valid")
+
+
+# --- spec gap audit (addendum B sections 2-4 against the base door rules) --------------------------
+
+
+def test_imported_tickets_cost_nothing_even_with_a_fee_and_tax(api):
+    """B2: tickets issued by CSV import cost nothing: price, fee and tax are all 0."""
+    owner = register(api)
+    org_id = create_org(api, owner)["id"]
+    event_id = create_event(api, owner, org_id)["id"]
+    patched = api.send(Request("PATCH", f"/api/orgs/{org_id}/events/{event_id}",
+                               {"tax_rate_bps": 1300}, owner.auth))
+    assert patched.status == 200 and patched.json()["event"]["tax_rate_bps"] == 1300
+    tt = add_ticket_type(api, owner, org_id, event_id, name="GA", price_cents=PRICE,
+                         fee_cents=300, quantity=10)
+    assert tt["fee_cents"] == 300
+    publish(api, owner, org_id, event_id)
+    ledger = api.send(Request("GET", f"/api/orgs/{org_id}/ledger", headers=owner.auth))
+    assert ledger.status == 200
+    before = ledger.json()["summary"]
+
+    email = f"door.free.{uuid.uuid4().hex}@example.test"
+    reply = import_csv(org_id, event_id, csv_bytes([(email, "Free Guest", "GA")]), owner)
+    assert reply.status == 200 and reply.json() == {"imported": 1, "errors": []}
+    items = api.send(Request("GET", f"/api/orgs/{org_id}/events/{event_id}/attendees",
+                             headers=owner.auth)).json()["items"]
+    [t] = [i for i in items if i["holder_email"] == email]
+    money = (t["price_cents"], t["price_paid_cents"], t["fee_cents"], t["tax_cents"], t["refunded_cents"])
+    assert money == (0, 0, 0, 0, 0)
+    assert t["order_id"] is None
+    after = api.send(Request("GET", f"/api/orgs/{org_id}/ledger", headers=owner.auth)).json()["summary"]
+    assert after == before  # no ledger entry for a complimentary ticket
+
+
+def test_attendee_search_finds_the_current_holder_after_a_transfer(api):
+    """B4 'attendee lists show the current holder' with base '?q= matches the holder's email'."""
+    ev = make_event(api)
+    buyer = register(api)
+    held = buy(api, ev, buyer)
+    to = new_email()
+    assert transfer(api, buyer, held.id, to).status == 200
+
+    def found(q: str) -> set[str]:
+        reply = api.send(Request("GET", f"{ev.base}/attendees?q={q}", headers=ev.owner.auth))
+        assert reply.status == 200
+        return {i["id"] for i in reply.json()["items"]}
+
+    assert held.id in found(to.split("@")[0].upper())  # case-insensitive substring of the new email
+    assert held.id not in found(buyer.email.split("@")[0])
+
+
+def test_an_imported_ticket_can_be_transferred_and_its_new_code_admits(api):
+    ev = make_event(api)
+    holder = register(api)
+    reply = import_csv(ev.org_id, ev.event_id, csv_bytes([(holder.email, "Holder", "GA")]), ev.owner)
+    assert reply.status == 200 and reply.json()["imported"] == 1
+    [item] = api.send(Request("GET", f"{ev.base}/attendees", headers=ev.owner.auth)).json()["items"]
+    recipient = register(api)
+    moved = transfer(api, holder, item["id"], recipient.email)
+    assert moved.status == 200
+    ticket = moved.json()["ticket"]
+    assert ticket["order_id"] is None and ticket["transfer_count"] == 1
+    assert ticket["holder_email"] == recipient.email and ticket["price_paid_cents"] == 0
+    status = scan(api, ev, code_of(get_ticket(api, recipient, item["id"]))).status
+    assert status == 200
+
+
+def test_the_holder_still_gets_a_void_ticket(api):
+    """GET /api/tickets/{id}: the current holder gets 200 whatever the ticket's status."""
+    ev = make_event(api)
+    buyer = register(api)
+    held = buy(api, ev, buyer)
+    assert refund(api, ev, held).status == 201
+    reply = get_ticket(api, buyer, held.id)
+    assert reply.status == 200 and reply.json()["ticket"]["status"] == "void"
+
+
+def test_an_invalid_to_email_is_400_before_the_void_409(api):
+    """Precedence 400 -> 409: a bad body on a void ticket is a 400, not ticket_void."""
+    ev = make_event(api)
+    buyer = register(api)
+    held = buy(api, ev, buyer)
+    assert refund(api, ev, held).status == 201
+    reply = transfer(api, buyer, held.id, "not-an-email")
+    assert_error_body(reply.status, reply.body, 400, "validation_error")
+    reply = transfer(api, buyer, held.id, buyer.email.upper())  # own email, any case
+    assert_error_body(reply.status, reply.body, 400, "validation_error")
+    reply = transfer(api, buyer, held.id, new_email())
+    assert reply.status == 409 and error_code(reply) == "ticket_void"
+
+
+def test_a_transferred_code_is_long_and_new_each_time(api):
+    """Base: codes have at least 128 bits of randomness (22+ base64url characters)."""
+    ev = make_event(api)
+    holder = register(api)
+    held = buy(api, ev, holder)
+    codes = [held.code]
+    for _ in range(2):
+        nxt = register(api)
+        assert transfer(api, holder, held.id, nxt.email).status == 200
+        codes.append(code_of(get_ticket(api, nxt, held.id)))
+        holder = nxt
+    long_enough = all(len(c) >= 22 for c in codes[1:])
+    all_new = len(set(codes)) == len(codes)
+    assert long_enough
+    assert all_new

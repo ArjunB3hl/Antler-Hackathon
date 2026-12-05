@@ -40,7 +40,9 @@ from app.txretry import with_deadlock_retry
 from app.inventory import expire_due_holds_for, expire_order
 from app.orders import ORDER_COLUMNS, issue_tickets, order_with_tickets
 from app.orgs import ANY_ROLE, forbidden, not_found, require_member
+from app.routes.ledger import org_ledger
 from app.validation import is_well_formed_id
+from app.webhooks.events import record_event
 
 EXPIRY_BATCH = 100
 
@@ -408,8 +410,10 @@ async def _pay(conn, order_id: str, org_id: str, event_id: str, user, succeed: b
                 _INSERT_LEDGER, (str(uuid.uuid4()), org_id, order_id, "payment", order_row[4])
             )
             payload = await order_with_tickets(conn, order_row)
-            # WEBHOOK: record_event(conn, org_id=org_id, event_type="order.paid",
-            #                       data={"order": payload["order"]})  -- same transaction
+            # The webhook event exists exactly when the payment commits (same transaction).
+            await record_event(
+                conn, org_id=org_id, event_type="order.paid", data={"order": payload["order"]}
+            )
     if expired:
         raise _invalid_state()
     return JSONResponse(payload)
@@ -434,4 +438,5 @@ ORDER_ROUTES = [
     Route("/events/{event_id}/orders", create_order, methods=["POST"]),
     Route("/orders/{order_id}", get_order, methods=["GET"]),
     Route("/orders/{order_id}/pay", pay_order, methods=["POST"]),
+    Route("/orgs/{org_id}/ledger", org_ledger, methods=["GET"]),
 ]

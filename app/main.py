@@ -23,9 +23,10 @@ from app.config import load_settings
 from app.db import conninfo_for, create_pool
 from app.errors import EXCEPTION_HANDLERS, error_response
 from app.logging_setup import access_line, new_error_id, safe_method
+from app.pagination import load_cursor_key
 from app.route_labels import SCOPE_KEY, resolve_route_template, route_label
 from app.routes import api_routes
-from app.security import create_hash_limiter
+from app.security import create_dummy_hash, create_hash_limiter
 
 access_log = logging.getLogger("gatehouse.access")
 error_log = logging.getLogger("gatehouse.errors")
@@ -42,6 +43,8 @@ async def lifespan(app: Starlette) -> AsyncIterator[None]:
     app.state.pool = pool
     app.state.settings = SETTINGS
     app.state.hash_limiter = create_hash_limiter()
+    app.state.cursor_key = await load_cursor_key(pool)  # None -> loaded on first use
+    app.state.dummy_password_hash = await create_dummy_hash(app.state.hash_limiter)
     try:
         yield
     finally:

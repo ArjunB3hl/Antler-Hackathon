@@ -134,7 +134,7 @@ def register_body(email: str, password: str, name: str, **extra) -> bytes:
     return json.dumps({"email": email, "password": password, "name": name, **extra}).encode()
 
 
-# --- items 1-5: requests against the running stack ----------------------------------------
+# --- items 1-5 and 8: requests against the running stack ----------------------------------------
 
 
 def item_1(run: Run) -> None:
@@ -217,6 +217,49 @@ def item_5(run: Run) -> None:
     run.check("5 no injected log line", fake == 0, f"{fake} line(s) starting with the forged timestamp")
     run.check(f"5 access line is {UNMATCHED}", access_lines(new, f"GET {UNMATCHED} 404") == 1,
               f"{access_lines(new, f'GET {UNMATCHED} 404')} line(s)")
+
+
+def item_8(run: Run) -> None:
+    """Login and logout bodies and tokens never reach the api or db log."""
+    before = run.logs("api")
+    pw, local, wrong, unknown, bogus = (run.marker("8") for _ in range(5))
+    email = f"{local}@example.test"
+    reg_status = run.send("POST", "/api/auth/register", register_body(email, pw, "Login"))
+
+    def login_body(e: str, p: str, **extra) -> bytes:
+        return json.dumps({"email": e, "password": p, **extra}).encode()
+
+    conn = http.client.HTTPConnection(run.target.host, run.target.port, timeout=10)
+    try:
+        conn.request("POST", "/api/auth/login", body=login_body(email.upper(), pw))
+        response = conn.getresponse()
+        token = json.loads(response.read() or b"{}").get("token", "")
+        ok_status = response.status
+    finally:
+        conn.close()
+    statuses = [
+        reg_status,
+        ok_status,
+        run.send("POST", "/api/auth/login", login_body(email, wrong)),
+        run.send("POST", "/api/auth/login", login_body(f"{unknown}@example.test", wrong)),
+        run.send("POST", "/api/auth/login", login_body(email, pw, extra=wrong)),
+        run.send("POST", "/api/auth/logout", headers={"Authorization": f"Bearer {bogus}"}),
+        run.send("POST", "/api/auth/logout", body=login_body(email, pw),
+                 headers={"Authorization": f"Bearer {token}"}),
+        run.send("GET", "/api/me", headers={"Authorization": f"Bearer {token}"}),
+    ]
+    if token:
+        # The issued token is a secret too: count it like a marker in every source.
+        run.markers.setdefault("8", []).append(token)
+    expected = [201, 200, 401, 401, 400, 401, 204, 401]
+    run.check("8 login/logout statuses (201, 200, 401, 401, 400, 401, 204, 401)", statuses == expected,
+              f"{statuses}")
+    new = new_part(before, run.logs("api"))
+    run.check("8 access lines use the templates",
+              access_lines(new, "POST /api/auth/login 200") == 1 and
+              access_lines(new, "POST /api/auth/logout 204") == 1,
+              f"{access_lines(new, 'POST /api/auth/login 200')} login 200, "
+              f"{access_lines(new, 'POST /api/auth/logout 204')} logout 204")
 
 
 # --- item 6: database outage -----------------------------------------------------------------
@@ -372,6 +415,7 @@ def main() -> int:
     item_3(run)
     item_4(run)
     item_5(run)
+    item_8(run)
     if options.db_outage:
         item_6(run)
     run.api_log = run.logs("api")

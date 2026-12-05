@@ -132,3 +132,44 @@ def insert_webhook(org_id: str, event_types: list[str], *, url: str = "https://e
         f"gen_random_uuid()::text, {'now()' if deleted else 'NULL'})"
     )
     return webhook_id
+
+
+ALLOWED_HOST = os.environ.get("WEBHOOK_TEST_ALLOWED_HOST", "host.docker.internal")
+WEBHOOK_KEYS = {"id", "org_id", "url", "events", "created_at"}
+ATTEMPT_KEYS = {"id", "event_id", "event_type", "attempt", "status_code", "created_at"}
+
+
+def assert_error(reply, status: int, code: str) -> None:
+    assert reply.status == status
+    body = reply.json()
+    assert set(body) == {"error"} and set(body["error"]) == {"code", "message"}
+    assert body["error"]["code"] == code
+
+
+def add_member(org_id: str, user_id: str, role: str) -> None:
+    assert role in ("owner", "staff")
+    psql(f"INSERT INTO memberships (org_id, user_id, role) VALUES "
+         f"('{checked_id(org_id)}', '{checked_id(user_id)}', '{role}')")
+
+
+@dataclass(frozen=True)
+class Hook:
+    """A webhook created through the API. The repr hides the secret."""
+
+    id: str
+    url: str
+    secret: str = field(repr=False)
+
+
+def create_webhook(api, user: User, org_id: str, url: str, events: list[str]) -> Hook:
+    reply = api.send(Request("POST", f"/api/orgs/{org_id}/webhooks", {"url": url, "events": events}, user.auth))
+    assert reply.status == 201
+    data = reply.json()
+    return Hook(data["webhook"]["id"], data["webhook"]["url"], data["secret"])
+
+
+def api_logs() -> str:
+    result = subprocess.run([*compose_prefix(), "logs", "--no-color", "api"], cwd=REPO_ROOT,
+                            capture_output=True, text=True, timeout=60)
+    assert result.returncode == 0, "compose logs failed"
+    return result.stdout + result.stderr

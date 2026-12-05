@@ -59,9 +59,12 @@ is never returned. `scope` binds a cursor to one list and its owner, for example
    record nothing. Otherwise insert one row stamped with that clock value and return the single
    shared 401. This is the only place `login_attempts` is ever written, so a key never holds
    more than ten rows inside the window.
-5. **Match** (one transaction). It only inserts the session, then answers `200 {user, token}`.
-   It never reads or writes `login_attempts`: if the insert fails, it rolls back and no failure
-   is recorded.
+5. **Match** (one transaction). Lock and re-read the window by the database clock (F3): if ten
+   mismatches completed while this attempt was verifying, answer 429 with the same Retry-After
+   rule. Otherwise insert the session and answer `200 {user, token}`. It never writes
+   `login_attempts`: a refusal or a failed insert rolls back and no failure is recorded.
+   `test_db_assisted_success_rechecks_the_block_after_verifying` forces the overlap with a
+   `users` table lock (no timing).
 
 Why failures are recorded only after verification: the checkpoint `b146549` reserved a row
 before verifying and deleted it on success. Pending correct logins then counted as failures

@@ -239,12 +239,17 @@ async def login(request: Request) -> JSONResponse:
         async with pool.connection() as conn:
             raise await _record_mismatch(conn, key)
 
-    # Success never reads or writes login_attempts: if the session insert fails, the
-    # transaction rolls back and no failed login exists.
+    # Success re-checks the block under the per-email lock, by the database clock: ten
+    # mismatches that completed while this attempt was verifying make it 429 too (F3). It
+    # never writes login_attempts: a refusal or a failed session insert rolls back and
+    # leaves no failed login.
     user_id, email, name, created_at, _ = user_row
     token, digest = new_session_token()
     async with pool.connection() as conn:
         async with conn.transaction():
+            _, remaining = await _locked_window(conn, key)
+            if is_blocked(len(remaining)):
+                raise _rate_limited(remaining)
             await conn.execute(_INSERT_SESSION, (digest, user_id))
 
     user = {"id": user_id, "email": email, "name": name, "created_at": created_at}

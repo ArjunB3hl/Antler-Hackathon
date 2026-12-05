@@ -15,6 +15,7 @@ from tests.identity_events_support import (
     assert_error,
     create_event,
     create_org,
+    db_sql,  # noqa: F401  (fixture)
     register,
     walk,
 )
@@ -321,5 +322,72 @@ def test_demote_racing_remove(local_api, send_together, pair):
             Request("DELETE", f"{members_path(org_id)}/{a.id}", headers=b.auth),
         )
         assert sorted([r1.status, r2.status]) in ([200, 409], [204, 409])
+        assert (r1 if r1.status == 409 else r2).json()["error"]["code"] == "last_owner"
+        assert_one_owner_left(local_api, a, b, org_id)
+
+
+def test_add_racing_remove_of_the_adder(local_api, send_together, pair):
+    """Owner A adds C as owner while owner B removes A: never a 5xx, an owner always remains."""
+    a, b = pair
+    for _ in range(5):
+        c = register(local_api)
+        org_id = two_owner_org(local_api, a, b)
+        r_add, r_remove = send_together(
+            Request("POST", members_path(org_id), {"email": c.email, "role": "owner"}, a.auth),
+            Request("DELETE", f"{members_path(org_id)}/{a.id}", headers=b.auth),
+        )
+        assert r_remove.status == 204
+        assert r_add.status in (201, 404)  # 404: A was removed before its add ran
+        final = roles(local_api, b, org_id)
+        assert a.id not in final and final[b.id] == "owner"
+        assert (c.id in final) == (r_add.status == 201)
+
+
+def test_add_racing_remove_of_the_same_user(local_api, send_together, pair):
+    a, _ = pair
+    for _ in range(5):
+        x = register(local_api)
+        org = create_org(local_api, a)
+        r_add, r_remove = send_together(
+            Request("POST", members_path(org["id"]), {"email": x.email, "role": "staff"}, a.auth),
+            Request("DELETE", f"{members_path(org['id'])}/{x.id}", headers=a.auth),
+        )
+        assert r_add.status == 201
+        assert r_remove.status in (204, 404)  # 404: not yet a member when the removal looked
+        assert (x.id in roles(local_api, a, org["id"])) == (r_remove.status == 404)
+
+
+def test_db_assisted_mutual_demotion_forced_overlap(local_api, send_together, pair, db_sql):
+    """Both requests queue on the org-row lock held from psql, so they overlap by construction:
+    exactly one 200 and one 409 last_owner, whatever the host speed."""
+    import os
+    import shlex
+    import subprocess
+    import time
+
+    from tests.identity_events_support import REPO_ROOT, checked_id
+
+    a, b = pair
+    for _ in range(3):
+        org_id = checked_id(two_owner_org(local_api, a, b))
+        holder = subprocess.Popen(
+            [*shlex.split(os.environ["GATEHOUSE_PSQL"]), "-qAt", "-c",
+             f"BEGIN; SELECT 1 FROM organizations WHERE id = '{org_id}' FOR NO KEY UPDATE; "
+             "SELECT pg_sleep(4); COMMIT;"],
+            cwd=REPO_ROOT, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        try:
+            deadline = time.monotonic() + 30
+            while db_sql("SELECT count(*) FROM pg_stat_activity WHERE query LIKE '%pg_sleep(4)%' "
+                         "AND state = 'active' AND pid <> pg_backend_pid()") == "0":
+                assert time.monotonic() < deadline, "lock holder never started"
+                time.sleep(0.2)
+            r1, r2 = send_together(
+                Request("PATCH", f"{members_path(org_id)}/{b.id}", {"role": "staff"}, a.auth),
+                Request("PATCH", f"{members_path(org_id)}/{a.id}", {"role": "staff"}, b.auth),
+            )
+        finally:
+            holder.wait(timeout=60)
+        assert sorted([r1.status, r2.status]) == [200, 409]
         assert (r1 if r1.status == 409 else r2).json()["error"]["code"] == "last_owner"
         assert_one_owner_left(local_api, a, b, org_id)

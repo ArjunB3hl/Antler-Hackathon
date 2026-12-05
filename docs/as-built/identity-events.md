@@ -108,9 +108,8 @@ join. Scope: `me-orgs:{user_id}`.
   list to one org, and an unknown slug (or a value that cannot be a slug) gives `200 {"items":
   [], "next_cursor": null}`. A repeated `org` is 400. Either way it is one indexed query with
   no per-row queries; the org filter uses `events_org_published_seq_idx` (migration `0010`).
-  Scopes: `public-events` and `public-events:org:{slug}`. With 100 published events and 50
-  concurrent clients, p95 was 126 ms (org filter) and 144 ms (unfiltered) on a shared,
-  heavily loaded machine.
+  Scopes: `public-events` and `public-events:org:{slug}`. Latency: not measured (host busy);
+  waiting for the reserved quiet window.
 - `_LOCK_EVENT` now uses `FOR NO KEY UPDATE`, the same one-word change the orders writer makes.
   The event column list and the `cover_url` line of `event_json` are untouched (they belong to
   the door writer).

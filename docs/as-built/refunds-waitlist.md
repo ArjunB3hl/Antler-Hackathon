@@ -31,12 +31,14 @@ refund row, `record_event(order.refunded, {"order", "refund"})`, the idempotency
 
 REF-01 (Arjun 2026-12-05): a body of exactly `{"ticket_ids": []}` with a valid key is not
 refused at the held-400 step; it runs the same transaction up to the idempotency lookup, then
-`app.refunds.refuse_empty_refund` locks the order: `pending` or `cancelled` -> 409
-`idempotency_conflict` (reused key, other body) else 409 `invalid_order_state`; any other
-status (paid, partially refunded, refunded, expired) -> the same 400 `validation_error` as
-before. Always a refusal: nothing is written or stored, so the same key repeats the refusal.
-A real ticket of another order on a pending/cancelled order stays 400 (not a ticket of this
-order). Check order: 401 -> 404 -> 403 -> 400 (key, malformed body, malformed ids) -> [locked]
+`app.refunds.refuse_empty_refund` locks the order: `pending`, `cancelled` or `expired` (Arjun,
+final candidate 5 Dec) -> 409 `idempotency_conflict` (reused key, other body) else 409
+`invalid_order_state`; any other status (paid, partially refunded, refunded) -> the same 400
+`validation_error` as before. Always a refusal: nothing is written or stored, so a failed
+request leaves its key available (the same key later succeeds on a refundable order). A real
+ticket of another order on a pending/cancelled/expired order stays 400 (not a ticket of this
+order). A key consumed by a successful refund: a different valid body -> 409
+`idempotency_conflict`; the same body -> the stored 201 verbatim. Check order: 401 -> 404 -> 403 -> 400 (key, malformed body, malformed ids) -> [locked]
 404/403 re-check -> REF-01 409 / 400 for `[]`, else the steps above.
 
 Refund object: `{"id", "order_id", "amount_cents", "ticket_ids", "created_at"}`; response

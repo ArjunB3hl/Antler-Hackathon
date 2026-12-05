@@ -8,12 +8,15 @@ Idempotency-Key:
   B. cancelled order, {"ticket_ids": []}                         -> 409 invalid_order_state
   C. pending order,   a real ticket of a DIFFERENT paid order     -> 400 validation_error
   D. cancelled order, the same foreign ticket                     -> 400 validation_error
+  Final (Arjun): an expired order answers like pending/cancelled ([] -> 409, foreign -> 400);
+  a key consumed by a successful refund + a different body -> 409 idempotency_conflict; a
+  refused request leaves its key available.
 Every refusal changes nothing: the target order, the foreign order and its ticket, and the
 org ledger read the same before and after (and so does a repeat of the same key).
 Neighbours keep their built answers.
 
-HTTP only, except one DB-assisted case that back-dates a hold to observe an expired order (it
-skips without GATEHOUSE_COMPOSE). Failure messages never carry tokens or ticket codes.
+HTTP only, except the expired-order cases, which back-date a hold in the database before the API
+expires it (they skip without GATEHOUSE_COMPOSE). Failure messages never carry tokens or ticket codes.
 """
 
 from __future__ import annotations
@@ -175,11 +178,79 @@ def test_ref01_missing_idempotency_key_with_an_empty_list_is_still_400(local_api
     assert_error(reply, 400, "validation_error")
 
 
-def test_ref01_db_assisted_expired_order_with_an_empty_list_keeps_its_built_400(local_api, fx):
-    """Not named by Arjun: left as built. Observed here so Fable can tell him."""
-    psql(f"UPDATE orders SET expires_at = now() - interval '1 second' WHERE id = '{checked(fx.p1)}'")
-    # Creating any order of the event expires overdue holds first (orders' pre-step).
-    assert create_order(local_api, register(local_api), fx.shop.event_id, [line(fx.tt, 1)]).status == 201
-    view = _get(local_api, f"/api/orders/{fx.p1}", fx.buyer)
+def _expire(api, fx: Fixture, order_id: str) -> None:
+    """Back-date the hold (the one DB step), then let the API expire it: creating any order of
+    the event expires overdue holds first (orders' pre-step)."""
+    psql(f"UPDATE orders SET expires_at = now() - interval '1 second' WHERE id = '{checked(order_id)}'")
+    assert create_order(api, register(api), fx.shop.event_id, [line(fx.tt, 1)]).status == 201
+    view = _get(api, f"/api/orders/{order_id}", fx.buyer)
     assert view.status == 200 and view.json()["order"]["status"] == "expired"
-    assert_error(refund(local_api, fx.shop, fx.p1, []), 400, "validation_error")
+
+
+@pytest.mark.parametrize("ids, status, code", [
+    ("empty", 409, "invalid_order_state"),      # (a) Arjun, final: expired joins pending/cancelled
+    ("foreign", 400, "validation_error"),       # (b) a ticket of another order is still 400
+])
+def test_ref01_db_assisted_expired_order(local_api, fx, ids, status, code):
+    _expire(local_api, fx, fx.p1)
+    ticket_ids = [] if ids == "empty" else [fx.f_ticket]
+    key = uuid.uuid4().hex
+    before = snapshot(local_api, fx, fx.p1)
+    assert before["target"]["status"] == "expired"
+    assert_error(refund(local_api, fx.shop, fx.p1, ticket_ids, key=key), status, code)
+    assert_unchanged(before, snapshot(local_api, fx, fx.p1))
+    assert_error(refund(local_api, fx.shop, fx.p1, ticket_ids, key=key), status, code)
+    assert_unchanged(before, snapshot(local_api, fx, fx.p1))
+
+
+# --- keys: consumed by a success vs left free by a refusal (Arjun, final) ------------------------
+
+
+def two_ticket_order(api, fx: Fixture) -> tuple[User, str, list[str]]:
+    buyer = register(api)
+    g = paid_order(api, buyer, fx.shop.event_id, [line(fx.tt, 2)])
+    assert g["order"]["status"] == "paid" and len(g["tickets"]) == 2
+    return buyer, g["order"]["id"], [t["id"] for t in g["tickets"]]
+
+
+def refund_entries(api, fx: Fixture) -> tuple[int, dict]:
+    reply = _get(api, f"/api/orgs/{fx.shop.org_id}/ledger?limit=200", fx.shop.owner)
+    assert reply.status == 200, why(reply)
+    return sum(1 for e in reply.json()["items"] if e["type"] == "refund"), reply.json()["summary"]
+
+
+def test_ref01_key_consumed_by_a_success_conflicts_on_a_different_body(local_api, fx):
+    """(c) K succeeds; K with a different (valid) body -> 409 idempotency_conflict; K with the
+    same body -> the original 201 verbatim. Exactly one refund throughout."""
+    buyer, g, (t1, t2) = two_ticket_order(local_api, fx)
+    key = uuid.uuid4().hex
+    first = refund(local_api, fx.shop, g, [t1], key=key)
+    assert first.status == 201, why(first)
+    after_first = refund_entries(local_api, fx)
+    order_after = _get(local_api, f"/api/orders/{g}", buyer).json()["order"]
+    assert after_first[0] == 1 and order_after["status"] == "partially_refunded"
+
+    assert_error(refund(local_api, fx.shop, g, [t2], key=key), 409, "idempotency_conflict")
+    assert refund_entries(local_api, fx) == after_first
+    same = _get(local_api, f"/api/orders/{g}", buyer).json()["order"] == order_after
+    assert same, "the order changed after the conflict"
+
+    again = refund(local_api, fx.shop, g, [t1], key=key)
+    assert again.status == 201 and again.body == first.body, why(again)
+    assert refund_entries(local_api, fx) == after_first
+
+
+@pytest.mark.parametrize("refusal", ["409_invalid_order_state", "400_validation_error"])
+def test_ref01_key_of_a_refused_request_stays_available(local_api, fx, refusal):
+    """(d) K refused (nothing stored), then K with a valid body on a refundable order -> 201."""
+    _buyer, g, (t1, _t2) = two_ticket_order(local_api, fx)
+    key = uuid.uuid4().hex
+    if refusal == "409_invalid_order_state":
+        assert_error(refund(local_api, fx.shop, fx.p1, [], key=key), 409, "invalid_order_state")
+    else:
+        assert_error(refund(local_api, fx.shop, fx.p1, [fx.f_ticket], key=key), 400, "validation_error")
+    assert refund_entries(local_api, fx)[0] == 0
+    reply = refund(local_api, fx.shop, g, [t1], key=key)
+    assert reply.status == 201, why(reply)
+    assert reply.json()["refund"]["ticket_ids"] == [t1]
+    assert refund_entries(local_api, fx)[0] == 1

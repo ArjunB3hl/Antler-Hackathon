@@ -12,8 +12,8 @@ replaying their own old key gets 403, a removed one 404, and nothing is written.
 4. (no replay outside the transaction: MON-REFUND-REPLAY-TOCTOU);
 5. raise the held 400; malformed ticket ids are 400 (they cannot be tickets of the order).
    Exception (REF-01, Arjun 2026-12-05): a body that is exactly `{"ticket_ids": []}` with a
-   valid key goes on to step 6, where under the locks a pending or cancelled order gives
-   409 (idempotency_conflict, else invalid_order_state) and any other order the same 400;
+   valid key goes on to step 6, where under the locks a pending, cancelled or expired order
+   gives 409 (idempotency_conflict, else invalid_order_state) and any other order the same 400;
 6. ONE transaction (rerun if Postgres picks it as a deadlock victim, app/txretry.py):
    advisory lock on (caller, key), membership FOR SHARE, the order's event FOR SHARE with its
    team_id read under that lock, the scope re-checked (`load_scope` in this transaction),

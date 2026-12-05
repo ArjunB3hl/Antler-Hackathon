@@ -29,6 +29,7 @@ def forbidden() -> ApiError:
 
 
 _MEMBER_ROLE = "SELECT role FROM memberships WHERE org_id = %s AND user_id = %s"
+_ORG_SHARE = "SELECT 1 FROM organizations WHERE id = %s FOR SHARE"
 
 
 async def require_member(
@@ -50,12 +51,29 @@ async def require_member(
     """
     if not is_well_formed_id(org_id):
         raise not_found()
+    shared_org = False
+    if lock:
+        # Security audit, finding 3. A staff member's right to write depends on team
+        # memberships and team parents, which the team routes change while holding the
+        # organization row FOR NO KEY UPDATE. Taking that row FOR SHARE here, BEFORE the
+        # membership row (global lock order: organization -> membership -> event), makes the
+        # team scope this transaction is about to read stable until it commits: a team change
+        # either commits first (and is seen) or waits for this write. Owners do not depend on
+        # teams, so they skip it (peeked without a lock, re-checked below under the lock).
+        cur = await conn.execute(_MEMBER_ROLE, (org_id, user["id"]))
+        peek = await cur.fetchone()
+        if peek is not None and peek[0] != OWNER:
+            await conn.execute(_ORG_SHARE, (org_id,))
+            shared_org = True
     query = _MEMBER_ROLE + (" FOR SHARE" if lock else "")
     cur = await conn.execute(query, (org_id, user["id"]))
     row = await cur.fetchone()
     if row is None:
         raise not_found()
     role = row[0]
+    if lock and role != OWNER and not shared_org:
+        # Demoted from owner between the peek and the lock (rare): still take the org lock.
+        await conn.execute(_ORG_SHARE, (org_id,))
     if role not in allowed_roles:
         raise forbidden()
     return role

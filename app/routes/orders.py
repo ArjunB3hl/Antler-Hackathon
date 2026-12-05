@@ -333,7 +333,7 @@ _ORDER_OWNERSHIP = (
     "SELECT o.user_id, e.org_id, o.event_id, e.team_id FROM orders o "
     "JOIN events e ON e.id = o.event_id WHERE o.id = %s"
 )
-_LOCK_ORDER_EVENT = "SELECT 1 FROM events WHERE id = %s FOR SHARE"
+_LOCK_ORDER_EVENT = "SELECT status FROM events WHERE id = %s FOR SHARE"
 _LOCK_ORDER = f"SELECT {ORDER_COLUMNS} FROM orders WHERE id = %s FOR NO KEY UPDATE"
 _ITEMS_FOR_PAY = (
     "SELECT ticket_type_id, quantity, unit_price_cents FROM order_items "
@@ -377,6 +377,16 @@ async def load_own_order(request: Request, user) -> tuple[str, str, str]:
     return order_id, org_id, event_id
 
 
+async def _lock_live_event(conn, event_id: str) -> None:
+    """Event row FOR SHARE, status re-read under the lock. A cancelled event's cascade has
+    already settled every pending order, so this answers exactly what the order-status check
+    would (409 `invalid_order_state`); it only refuses earlier, before any order lock."""
+    cur = await conn.execute(_LOCK_ORDER_EVENT, (event_id,))
+    row = await cur.fetchone()
+    if row is None or row[0] == "cancelled":
+        raise _invalid_state()
+
+
 async def _pay(conn, order_id: str, org_id: str, event_id: str, user, succeed: bool) -> Response:
     """One transaction. Lock order: event FOR SHARE -> order -> ticket types (ascending id).
 
@@ -386,7 +396,7 @@ async def _pay(conn, order_id: str, org_id: str, event_id: str, user, succeed: b
     """
     expired = False
     async with conn.transaction():
-        await conn.execute(_LOCK_ORDER_EVENT, (event_id,))
+        await _lock_live_event(conn, event_id)
         cur = await conn.execute(_LOCK_ORDER, (order_id,))
         order_row = await cur.fetchone()
         status, expires_at = order_row[3], order_row[5]
@@ -453,7 +463,7 @@ async def _cancel(conn, order_id: str, event_id: str) -> Response:
     """One transaction. Lock order: event FOR SHARE -> order -> ticket types (ascending id)."""
     expired = False
     async with conn.transaction():
-        await conn.execute(_LOCK_ORDER_EVENT, (event_id,))
+        await _lock_live_event(conn, event_id)
         cur = await conn.execute(_LOCK_ORDER, (order_id,))
         order_row = await cur.fetchone()
         status, expires_at = order_row[3], order_row[5]

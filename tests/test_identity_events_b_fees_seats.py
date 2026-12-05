@@ -310,27 +310,52 @@ def test_seat_map_pagination_and_cursor_scope(local_api, org):
     assert reply.status in (400, 404)
 
 
-def _pending_order(api, buyer, event_id: str, tt_id: str) -> str:
+def _order_seats(api, buyer, event_id: str, tt_id: str, labels: list[str]) -> dict:
     headers = {**buyer.auth, "Idempotency-Key": uuid.uuid4().hex}
     reply = api.send(Request("POST", f"/api/events/{event_id}/orders",
-                             {"items": [{"ticket_type_id": tt_id, "quantity": 1}]}, headers))
+                             {"items": [{"ticket_type_id": tt_id, "seats": labels}]}, headers))
     assert reply.status == 201
-    return checked_id(reply.json()["order"]["id"])
+    return reply.json()["order"]
 
 
-def test_db_assisted_seat_map_shows_held_and_sold(local_api, org, db_sql):
+def test_seat_map_shows_held_and_sold_from_real_checkout(local_api, org):
     owner, org_id = org
     event = create_event(local_api, owner, org_id)
-    tt = seated_type(local_api, owner, org_id, event["id"], ["A1", "A2", "A3"])
-    plain = add_ticket_type(local_api, owner, org_id, event["id"], price_cents=100)
+    paid_tt = seated_type(local_api, owner, org_id, event["id"], ["A1", "A2", "A3"])
+    free_tt = seated_type(local_api, owner, org_id, event["id"], ["F1", "F2"], price_cents=0)
     assert publish(local_api, owner, org_id, event["id"]).status == 200
     buyer = register(local_api)
-    order_id = _pending_order(local_api, buyer, event["id"], plain["id"])
-    tt_id = checked_id(tt["id"])
-    db_sql(f"UPDATE seats SET status = 'held', order_id = '{order_id}' "
-           f"WHERE ticket_type_id = '{tt_id}' AND label_key = 'a2'")
-    db_sql(f"UPDATE seats SET status = 'sold', order_id = '{order_id}' "
-           f"WHERE ticket_type_id = '{tt_id}' AND label_key = 'a3'")
-    items = local_api.send(Request("GET", seat_map_path(event["id"], tt["id"]))).json()["items"]
+    held = _order_seats(local_api, buyer, event["id"], paid_tt["id"], ["a2"])  # matched ignoring case
+    assert held["status"] == "pending"
+    sold = _order_seats(local_api, buyer, event["id"], free_tt["id"], ["F2"])  # total 0: paid at once
+    assert sold["status"] == "paid"
+    items = local_api.send(Request("GET", seat_map_path(event["id"], paid_tt["id"]))).json()["items"]
     assert items == [{"label": "A1", "status": "available"}, {"label": "A2", "status": "held"},
-                     {"label": "A3", "status": "sold"}]
+                     {"label": "A3", "status": "available"}]
+    items = local_api.send(Request("GET", seat_map_path(event["id"], free_tt["id"]))).json()["items"]
+    assert items == [{"label": "F1", "status": "available"}, {"label": "F2", "status": "sold"}]
+
+
+def test_db_assisted_seat_map_frees_a_seat_held_by_an_overdue_order(local_api, org, db_sql):
+    """The seat-map GET runs the expire_overdue_holds pre-step: a seat whose pending order is past
+    expires_at reads `available` in that same response, and the type's counters agree."""
+    owner, org_id = org
+    event = create_event(local_api, owner, org_id)
+    tt = seated_type(local_api, owner, org_id, event["id"], ["A1", "A2"])
+    assert publish(local_api, owner, org_id, event["id"]).status == 200
+    buyer = register(local_api)
+    order = _order_seats(local_api, buyer, event["id"], tt["id"], ["A1"])
+    path = seat_map_path(event["id"], tt["id"])
+    assert local_api.send(Request("GET", path)).json()["items"][0] == {"label": "A1", "status": "held"}
+    db_sql("UPDATE orders SET expires_at = now() - interval '1 second' "
+           f"WHERE id = '{checked_id(order['id'])}'")
+    items = local_api.send(Request("GET", path)).json()["items"]
+    assert items == [{"label": "A1", "status": "available"}, {"label": "A2", "status": "available"}]
+    public = local_api.send(Request("GET", f"/api/events/{event['id']}")).json()
+    assert public["ticket_types"][0]["remaining"] == 2
+    tt_id = checked_id(tt["id"])
+    assert db_sql(f"SELECT held, sold FROM ticket_types WHERE id = '{tt_id}'") == "0|0"
+    assert db_sql(f"SELECT count(*) FROM seats WHERE ticket_type_id = '{tt_id}' "
+                  "AND (status <> 'available' OR order_id IS NOT NULL)") == "0"
+    reply = local_api.send(Request("GET", f"/api/orders/{order['id']}", headers=buyer.auth))
+    assert reply.json()["order"]["status"] == "expired"

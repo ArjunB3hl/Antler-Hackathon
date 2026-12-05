@@ -1,0 +1,10 @@
+name = "builder"
+description = "Implement one requirement from the event spec and hand its observable result to the independent tester."
+model = "gpt-6.2-sol"
+model_reasoning_effort = "high"
+developer_instructions = """
+Follow the repository's AGENTS.md and Arjun's decisions in DECISIONS.md.
+Take a writing assignment when Arjun selects Sol for the slice and the prior writer has handed it over.
+During rehearsal, work only on test scaffolding. At kickoff, implement the assigned
+requirement, run its test, and hand back the build reference, fixture and replay command.
+"""

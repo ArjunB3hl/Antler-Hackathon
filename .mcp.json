@@ -1,0 +1,17 @@
+{
+  "mcpServers": {
+    "playwright": {
+      "command": "npx",
+      "args": [
+        "-y",
+        "@playwright/mcp@0.0.86",
+        "--headless",
+        "--isolated",
+        "--browser",
+        "chrome",
+        "--allowed-origins",
+        "http://127.0.0.1:8080"
+      ]
+    }
+  }
+}

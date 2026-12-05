@@ -1,0 +1,11 @@
+{
+  "agent": "orchestrator",
+  "model": "claude-fable-5-2",
+  "effortLevel": "high",
+  "enabledMcpjsonServers": [
+    "playwright"
+  ],
+  "env": {
+    "CLAUDE_CODE_SUBAGENT_MODEL_FORCE": "0"
+  }
+}

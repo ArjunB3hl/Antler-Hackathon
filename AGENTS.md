@@ -1,0 +1,19 @@
+# Shared working agreement
+
+Fable leads architecture in the Claude chat. From the selected rule, propose the smallest design that satisfies it. Name the public entry point, the owner of the authoritative state, and what must succeed or fail together. Give Astra one design note with the rule ID, chosen boundary and a trade-off. At the twist, update only the decisions the amendment affects.
+
+Astra leads defensive security review in the Codex chat. Review Fable’s proposed boundary and the resulting patch. Trace who may act on which resource, where the server enforces that rule, and which durable effects a rejected or repeated action may produce. Apply the payment-review skill when money or credits are involved. Return findings against the exact commit with code or test evidence, any gaps, and a remediation for each finding.
+
+Fable assigns implementation and fixes to the named Haiku `writer`. Astra reviews the returned diff. Sol remains available as the Codex `builder` when Arjun assigns it a slice. Give each slice one writer and hand over the current diff before transferring ownership. Fable delegates independent acceptance checks to the named Opus `tester`. Give Opus only the original rule and Arjun’s settled decisions for its prediction. Afterward give it the build reference and disposable fixtures for observation.
+
+Read `event/spec.md` and any later organizer addenda in `event/` before changing Gatehouse. Keep the original brief verbatim. Save each published addendum in a separate dated file and link it from the README. Record settled judgments in `DECISIONS.md`.
+
+Gatehouse exposes an API on port 8080 with routes under `/api`. Exercise it through HTTP. Build from the published contract, including its mock payment rules. Use the sequence in `README.md` and the role prompts in `HARNESS.md`.
+
+Take one requirement at a time. Arjun owns any interpretation that changes an observable result. Give him two possible outcomes on the same input and the smallest question that distinguishes them. Continue with a requirement that both readings allow.
+
+The assigned writer owns app code, migrations, committed tests and accompanying documentation. Build one working path from the public entry point to durable state. Hand Fable the requirement ID, commit, local URL and disposable fixture identities. Keep that running build fixed until Claude finishes the observation.
+
+Opus predicts the result before seeing design notes, implementation or builder tests. On the identified build, Opus uses the running app and reports the expected result, observed state and replay steps to Fable. Arjun signs off or sends the evidence to Fable for a fix.
+
+At the twist, identify a changed outcome and an earlier behavior that still applies. At submission, check the exact public-facing instructions from a clean clone with `docker compose up`. Preserve both session logs with sensitive values redacted.

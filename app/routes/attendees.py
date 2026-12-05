@@ -4,15 +4,20 @@ GET  /api/orgs/{orgId}/events/{eventId}/attendees         paginated tickets, `?q
 GET  /api/orgs/{orgId}/events/{eventId}/attendees.csv     every ticket, spreadsheet-safe CSV
 POST /api/orgs/{orgId}/events/{eventId}/attendees/import  multipart `file` -> {imported, errors}
 
-List: membership, event and page read in one REPEATABLE READ, READ ONLY snapshot;
+Who may: app.door_access.require_event_access is the one check on every route here
+(membership, event in this org, Addendum A team coverage; each failure is the same 404).
+
+List: membership, event, team coverage and page read in one REPEATABLE READ, READ ONLY
+snapshot, all before `q`, cursor and limit are validated;
 one indexed query per page on tickets (event_id, seq), oldest first, through
 the shared pagination contract (app.pagination; the cursor scope binds event and `q`). Items are
 the ticket objects (app.orders.ticket_json) without `code`. `q` matches a
 case-insensitive substring of holder name or email; `%`, `_` and `\\` are escaped so
 they match literally, and the pattern is a bound parameter.
 
-Import, one transaction (retried as a whole on a deadlock):
-  membership FOR SHARE -> event row FOR SHARE (cancelled -> 409) -> ticket types of the
+Import: access (404, body drained) before the upload is read; then one transaction
+(retried as a whole on a deadlock):
+  membership FOR SHARE -> event row FOR SHARE, coverage re-judged (404; cancelled -> 409) -> ticket types of the
   event resolved by name -> the needed ticket-type rows FOR NO KEY UPDATE in ascending
   id -> every `remaining` checked (any short -> 409 sold_out, nothing written) ->
   `sold = sold + n` per type -> one complimentary ticket per valid row (order_id NULL,
@@ -35,19 +40,18 @@ from starlette.responses import JSONResponse, Response
 
 from app.auth import authenticate
 from app.csvio import MAX_IMPORT_BYTES, export_csv, parse_import
+from app.door_access import require_event_access
 from app.errors import ApiError
 from app.http import format_timestamp
 from app.identity import email_key
 from app.orders import TICKET_COLUMNS, ticket_json
-from app.orgs import ANY_ROLE, not_found, require_member
 from app.pagination import finish_page, read_page
 from app.routes.orders import expire_overdue_holds
 from app.txretry import with_deadlock_retry
 from app.uploads import drain_unread_body, read_upload
-from app.validation import has_control, is_well_formed_id
+from app.validation import has_control
 
 
-ATTENDEE_VIEWERS = ANY_ROLE
 MAX_QUERY_LENGTH = 200
 
 # --- serializer ----------------------------------------------------------------------
@@ -62,7 +66,6 @@ def attendee_json(row: tuple) -> dict:
 
 # --- SQL -----------------------------------------------------------------------------
 
-_EVENT_IN_ORG = "SELECT 1 FROM events WHERE id = %s AND org_id = %s"
 
 # Index use: `event_id = (SELECT %s::text)` hides the value from the planner's statistics,
 # so it always takes tickets (event_id, seq) instead of walking the global seq index and
@@ -92,7 +95,6 @@ WHERE t.event_id = (SELECT %s::text)
 ORDER BY t.event_id, t.seq
 """
 
-_EVENT_STATUS_FOR_SHARE = "SELECT status FROM events WHERE id = %s AND org_id = %s FOR SHARE"
 _TICKET_TYPE_NAMES = "SELECT id, name FROM ticket_types WHERE event_id = %s"
 _LOCK_TICKET_TYPES = """
 SELECT id, quantity - sold - held FROM ticket_types
@@ -118,12 +120,7 @@ async def _member_and_event(request: Request, *, drain: bool = False) -> tuple[d
     try:
         user = await authenticate(request)
         async with request.app.state.pool.connection() as conn:
-            await require_member(conn, org_id, user, ATTENDEE_VIEWERS)
-            if not is_well_formed_id(event_id):
-                raise not_found()
-            cur = await conn.execute(_EVENT_IN_ORG, (event_id, org_id))
-            if await cur.fetchone() is None:
-                raise not_found()
+            await require_event_access(conn, org_id, event_id, user)  # 404 incl. teams
     except ApiError:
         if drain:
             await drain_unread_body(request)
@@ -140,14 +137,6 @@ def like_pattern(q: str) -> str:
 # --- list ----------------------------------------------------------------------------
 
 
-async def _require_event_in_org(conn, org_id: str, event_id: str) -> None:
-    if not is_well_formed_id(event_id):
-        raise not_found()
-    cur = await conn.execute(_EVENT_IN_ORG, (event_id, org_id))
-    if await cur.fetchone() is None:
-        raise not_found()
-
-
 async def list_attendees(request: Request) -> JSONResponse:
     user = await authenticate(request)
     org_id = request.path_params["org_id"]
@@ -160,8 +149,7 @@ async def list_attendees(request: Request) -> JSONResponse:
         # removed before this snapshot gets 404, never rows created after the removal.
         async with conn.transaction():
             await conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
-            await require_member(conn, org_id, user, ATTENDEE_VIEWERS)
-            await _require_event_in_org(conn, org_id, event_id)
+            await require_event_access(conn, org_id, event_id, user)
             # 400s only after the 404 checks.
             if len(q) > MAX_QUERY_LENGTH or has_control(q):
                 raise ApiError(400, "validation_error", f"q must be at most {MAX_QUERY_LENGTH} "
@@ -193,8 +181,7 @@ async def export_attendees(request: Request) -> Response:
         # slow client never holds a transaction open.
         async with conn.transaction():
             await conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
-            await require_member(conn, org_id, user, ATTENDEE_VIEWERS)
-            await _require_event_in_org(conn, org_id, event_id)
+            await require_event_access(conn, org_id, event_id, user)
             cur = await conn.execute(_EXPORT, (event_id,))
             rows = await cur.fetchall()
     text = export_csv(
@@ -242,12 +229,9 @@ async def import_attendees(request: Request) -> JSONResponse:
 
     async def work(conn) -> dict:
         async with conn.transaction():
-            await require_member(conn, org_id, user, ATTENDEE_VIEWERS, lock=True)
-            cur = await conn.execute(_EVENT_STATUS_FOR_SHARE, (event_id, org_id))
-            event = await cur.fetchone()
-            if event is None:
-                raise not_found()
-            if event[0] == "cancelled":
+            # Membership FOR SHARE, event row FOR SHARE, team coverage re-judged under them.
+            status = await require_event_access(conn, org_id, event_id, user, lock="share")
+            if status == "cancelled":
                 raise ApiError(409, "event_cancelled", "The event is cancelled")
 
             ids_by_name = await _ticket_type_ids_by_name(conn, event_id)

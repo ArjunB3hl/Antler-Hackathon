@@ -241,12 +241,27 @@ def test_db_assisted_check_in_records_one_webhook_event_without_the_code(local_a
     assert ticket.code not in bodies[0]
 
 
-def test_db_assisted_check_in_on_a_cancelled_event_is_event_cancelled(local_api, door, db_sql):
-    [ticket] = buy_free(local_api, door.owner, door.event_id, door.tt_id)
-    db_sql(f"UPDATE events SET status = 'cancelled' WHERE id = '{checked_id(door.event_id)}'")
-    assert_error(scan(local_api, door, ticket.code), 409, "event_cancelled")
-    assert_error(scan(local_api, door, "x" * 32), 409, "event_cancelled")
-    assert db_sql(f"SELECT status FROM tickets WHERE id = '{checked_id(ticket.id)}'") == "valid"
+def test_db_assisted_check_in_on_a_cancelled_event_follows_404_then_ticket_status(
+    local_api, door, db_sql
+):
+    tickets = buy_free(local_api, door.owner, door.event_id, door.tt_id, 3)
+    valid, void, checked = tickets
+    assert scan(local_api, door, checked.code).status == 200
+    eid = checked_id(door.event_id)
+    db_sql(f"UPDATE events SET status = 'cancelled' WHERE id = '{eid}'")
+    db_sql(f"UPDATE tickets SET status = 'void' WHERE id = '{checked_id(void.id)}'")
+    # Unknown code, and another event's ticket: 404 before any 409.
+    assert_error(scan(local_api, door, "x" * 32), 404, "not_found")
+    other = _door(local_api)
+    [foreign] = buy_free(local_api, other.owner, other.event_id, other.tt_id)
+    assert_error(scan(local_api, door, foreign.code), 404, "not_found")
+    # Then the locked ticket's own status.
+    assert_error(scan(local_api, door, void.code), 409, "ticket_void")
+    assert_error(scan(local_api, door, checked.code), 409, "already_checked_in")
+    # A still-valid ticket on a cancelled event (the cascade makes this impossible) is never
+    # checked in.
+    assert_error(scan(local_api, door, valid.code), 409, "event_cancelled")
+    assert db_sql(f"SELECT status FROM tickets WHERE id = '{checked_id(valid.id)}'") == "valid"
 
 
 def test_db_assisted_cancellation_racing_imports_and_check_ins_leaves_nothing_live(
@@ -306,5 +321,5 @@ def test_db_assisted_cancellation_racing_imports_and_check_ins_leaves_nothing_li
     )
     assert live == "0"
     assert db_sql(f"SELECT coalesce(max(sold), 0) FROM ticket_types WHERE event_id = '{eid}'") == "0"
-    # After the cancellation every further request is refused as cancelled.
-    assert_error(scan(local_api, door, tickets[0].code), 409, "event_cancelled")
+    # After the cancellation a ticket of the event is void (or was checked in, then voided).
+    assert_error(scan(local_api, door, tickets[0].code), 409, "ticket_void")

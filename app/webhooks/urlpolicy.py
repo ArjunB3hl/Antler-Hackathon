@@ -74,6 +74,7 @@ _BLOCKED_V6 = tuple(
     ipaddress.ip_network(n)
     for n in (
         "::/96",              # unspecified, loopback and IPv4-compatible (::a.b.c.d)
+        "::ffff:0:0/96",      # IPv4-mapped (::ffff:a.b.c.d), listed explicitly (audit 29)
         "64:ff9b::/96",       # NAT64
         "64:ff9b:1::/48",     # local-use NAT64
         "100::/64",           # discard-only

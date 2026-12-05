@@ -22,3 +22,10 @@ def test_finding_23_retry_base_is_bounded_and_defaults_unchanged():
     for bad in ("1e20", "86401", "inf", "nan", "0", "-1", "abc"):
         with pytest.raises(config.ConfigError):
             read(bad)
+
+
+def test_finding_29_ipv4_mapped_range_is_listed_explicitly():
+    import ipaddress
+
+    from app.webhooks import urlpolicy
+    assert ipaddress.ip_network("::ffff:0:0/96") in urlpolicy._BLOCKED_V6

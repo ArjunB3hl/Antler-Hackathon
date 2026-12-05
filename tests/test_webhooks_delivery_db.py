@@ -89,7 +89,8 @@ def test_db_assisted_delivers_signed_event_once(org_setup, receiver):
     record_events(org, [("order.paid", {"order": order})])
     [req] = receiver.wait_for(path, 1, timeout=WAIT)
     assert req.headers["Content-Type"] == "application/json"
-    assert _verify_signature(hook.secret, req), "signature does not verify"
+    signature_ok = _verify_signature(hook.secret, req)
+    assert signature_ok, "signature does not verify"
     assert abs(int(req.headers["X-Gatehouse-Timestamp"]) - time.time()) < 30
     body = json.loads(req.body)
     assert list(body) == ["id", "type", "created_at", "data"]
@@ -122,7 +123,8 @@ def test_db_assisted_retries_on_the_exact_schedule_then_stops(org_setup, receive
         assert gap >= expected - 0.05, f"attempt {n + 1} came {gap:.2f}s after attempt {n}, before the {expected}s wait"
     assert len({r.body for r in reqs}) == 1, "every retry sends identical bytes"
     assert len({json.loads(r.body)["id"] for r in reqs}) == 1
-    assert all(_verify_signature(hook.secret, r) for r in reqs)
+    signatures_ok = all(_verify_signature(hook.secret, r) for r in reqs)
+    assert signatures_ok, "a signature does not verify"
     time.sleep(BASE * 16 + 1)
     assert len(receiver.for_path(path)) == 5, "no sixth attempt"
     attempts = _attempts(api, owner, org, hook.id)

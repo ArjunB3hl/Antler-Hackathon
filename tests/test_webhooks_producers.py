@@ -132,7 +132,8 @@ def expect(s: Setup, event_type: str, count: int = 1) -> list[dict]:
             s.receiver.wait_for(path, len(s.receiver.for_path(path)) + 1, 0.05)
         assert len({json.loads(r.body)["id"] for r in got}) == count, f"{key}: {event_type}"
         for req in got:
-            assert _signed(s.hooks[key].secret, req)
+            signature_ok = _signed(s.hooks[key].secret, req)
+            assert signature_ok, "signature does not verify"
             body = json.loads(req.body)
             assert set(body) == {"id", "type", "created_at", "data"}
             assert not _has_code_key(body["data"])

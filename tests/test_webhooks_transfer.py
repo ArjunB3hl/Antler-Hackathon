@@ -113,7 +113,8 @@ def test_one_transfer_is_one_event_delivered_to_each_eligible_webhook(world, rec
     for tag, hook in (("owner", owner_hook), ("lead1", lead_hook)):
         got = receiver.wait_for(f"/h/{tag}", 1, WAIT)
         assert len(got) == 1, tag
-        assert _signed(hook.secret, got[0])
+        signature_ok = _signed(hook.secret, got[0])
+        assert signature_ok, "signature does not verify"
         body = json.loads(got[0].body)
         assert (body["id"], body["type"]) == (event_id, TRANSFERRED)
         assert body["data"]["from_email"] == data["from_email"]

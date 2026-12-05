@@ -20,7 +20,8 @@ from app.auth import authenticate
 from app.identity import email_key
 from app.order_scope import ORG_ORDERS_COVERED, org_list_scope
 from app.orders import (
-    ITEM_SEATS_SQL, ORDER_COLUMNS, ORDER_COLUMNS_O, TICKET_COLUMNS, order_json, ticket_json,
+    ITEM_SEATS_SQL, ORDER_COLUMNS, ORDER_COLUMNS_O, TICKET_COLUMNS, may_see_code, order_json,
+    ticket_holder_key, ticket_json,
 )
 from app.pagination import finish_page, read_page
 
@@ -46,6 +47,10 @@ SELECT i.order_id, i.ticket_type_id, i.quantity, i.unit_price_cents, i.unit_disc
 FROM order_items i JOIN ticket_types t ON t.id = i.ticket_type_id
 WHERE i.order_id = ANY(%s)
 ORDER BY t.seq
+"""
+# Addendum B (R1.5): the tickets of a page of the caller's orders, in one query.
+_TICKETS_OF_ORDERS = f"""
+SELECT {TICKET_COLUMNS} FROM tickets WHERE order_id = ANY(%s) ORDER BY seq
 """
 _MY_TICKETS = f"""
 SELECT {TICKET_COLUMNS}, seq FROM tickets
@@ -73,15 +78,35 @@ def _order_item_json(items: dict[str, list[tuple]]):
 
 
 async def my_orders(request: Request) -> JSONResponse:
+    """The caller's orders, each carrying its tickets like GET /api/orders/{id} (Addendum B
+    R1.5): every ticket listed, `code` only on tickets the caller still holds. Orders, items
+    and tickets come from one snapshot, with one items query and one tickets query per page."""
     user = await authenticate(request)
     scope = f"me-orders:{user['id']}"
     page = read_page(request, scope)
+    tickets: dict[str, list[tuple]] = defaultdict(list)
     async with request.app.state.pool.connection() as conn:
         async with conn.transaction():
             await conn.execute(_READ_ONLY_SNAPSHOT)
             cur = await conn.execute(_MY_ORDERS, (user["id"], page.after, page.limit + 1))
             rows, items = await _orders_page(conn, await cur.fetchall())
-    body = finish_page(request, scope, page, rows, lambda row: row[-1], _order_item_json(items))
+            if rows:
+                cur = await conn.execute(_TICKETS_OF_ORDERS, ([row[0] for row in rows],))
+                for ticket in await cur.fetchall():
+                    tickets[ticket[1]].append(ticket)  # TICKET_COLUMNS: order_id second
+    viewer_key = email_key(user["email"])
+    to_order = _order_item_json(items)
+
+    def to_json(row: tuple) -> dict[str, Any]:
+        body = to_order(row)
+        body["tickets"] = [
+            ticket_json(t, include_code=may_see_code(ticket_holder_key(t),
+                                                     viewer_email_key=viewer_key))
+            for t in tickets.get(row[0], [])
+        ]
+        return body
+
+    body = finish_page(request, scope, page, rows, lambda row: row[-1], to_json)
     return JSONResponse(body)
 
 

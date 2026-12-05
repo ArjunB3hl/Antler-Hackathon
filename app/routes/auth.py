@@ -1,4 +1,4 @@
-"""POST /api/auth/register and GET /api/me.
+"""POST /api/auth/register, POST /api/auth/login, POST /api/auth/logout and GET /api/me.
 
 Every handler follows the same order, top to bottom: authenticate, load the
 resource, check permission, parse and validate the body, then detect state
@@ -7,18 +7,20 @@ conflicts. That is the spec's precedence 401, 404, 403, 400, 409.
 
 from __future__ import annotations
 
+import hashlib
 import uuid
 from typing import Annotated, Any
 
 from pydantic import AfterValidator
 from starlette.requests import Request
-from starlette.responses import JSONResponse
+from starlette.responses import JSONResponse, Response
 
-from app.auth import authenticate
+from app.auth import authenticate, authenticate_session, unauthenticated
 from app.errors import ApiError
-from app.http import StrictBody, format_timestamp, read_json_object
+from app.http import StrictBody, discard_body, format_timestamp, read_json_object
 from app.identity import email_key
-from app.security import hash_password, new_session_token
+from app.login_limit import LOGIN_WINDOW_SECONDS, is_blocked, retry_after_seconds
+from app.security import hash_password, new_session_token, verify_password
 
 
 def _has_control(text: str) -> bool:
@@ -115,3 +117,149 @@ async def register(request: Request) -> JSONResponse:
 async def me(request: Request) -> JSONResponse:
     user = await authenticate(request)
     return JSONResponse({"user": user_json(user)})
+
+
+# --- login and logout -------------------------------------------------------
+
+MAX_EMAIL_LENGTH = 254
+MAX_PASSWORD_LENGTH = 1024
+
+
+class LoginBody(StrictBody):
+    # Any two strings: registration's shape rules are not applied, so a short
+    # password or malformed email is a failed login (401), never a 400.
+    email: str
+    password: str
+
+
+_KEY_LOCK = "SELECT pg_advisory_xact_lock(%s)"
+# Read AFTER the lock is held: clock_timestamp() is the real current time, unlike now(),
+# which is the transaction start and may predate the wait for the lock. The CTE holds a
+# volatile function, so Postgres evaluates it exactly once.
+_WINDOW = """
+WITH clock AS (SELECT clock_timestamp() AS t)
+SELECT clock.t,
+       extract(epoch FROM a.attempted_at + make_interval(secs => %(window)s) - clock.t)::float8
+FROM clock
+LEFT JOIN login_attempts a
+       ON a.email_key = %(key)s AND a.attempted_at > clock.t - make_interval(secs => %(window)s)
+ORDER BY a.attempted_at NULLS FIRST
+"""
+_PRUNE_ATTEMPTS = """
+DELETE FROM login_attempts
+WHERE email_key = %s AND attempted_at <= %s - make_interval(secs => %s)
+"""
+_RECORD_FAILURE = "INSERT INTO login_attempts (email_key, attempted_at) VALUES (%s, %s)"
+_USER_BY_KEY = """
+SELECT id, email, name, created_at, password_hash FROM users WHERE email_normalized = %s
+"""
+_REVOKE_SESSION = """
+UPDATE sessions SET revoked_at = now() WHERE token_hash = %s AND revoked_at IS NULL
+"""
+
+
+def _lock_id(key: str) -> int:
+    """A signed 64-bit advisory-lock id for one email key."""
+    digest = hashlib.sha256(b"gatehouse-login:" + key.encode("utf-8")).digest()
+    return int.from_bytes(digest[:8], "big", signed=True)
+
+
+def _rate_limited(seconds_until_expiry: list[float]) -> ApiError:
+    return ApiError(
+        429,
+        "rate_limited",
+        "Too many failed logins for this email; try again later",
+        headers={"Retry-After": str(retry_after_seconds(seconds_until_expiry))},
+    )
+
+
+async def _locked_window(conn, key: str) -> tuple[Any, list[float]]:
+    """Inside a transaction: take the per-key lock, then read the clock and the key's
+    failures in the trailing window. Returns (clock, seconds each failure has left, oldest first)."""
+    await conn.execute(_KEY_LOCK, (_lock_id(key),))
+    cur = await conn.execute(_WINDOW, {"window": LOGIN_WINDOW_SECONDS, "key": key})
+    rows = await cur.fetchall()
+    clock = rows[0][0]
+    return clock, [left for _, left in rows if left is not None]
+
+
+async def _precheck(conn, key: str) -> Any:
+    """Short transaction: 429 if the key is blocked (nothing written), else the user row or None."""
+    async with conn.transaction():
+        _, remaining = await _locked_window(conn, key)
+        if is_blocked(len(remaining)):
+            raise _rate_limited(remaining)
+        cur = await conn.execute(_USER_BY_KEY, (key,))
+        return await cur.fetchone()
+
+
+async def _record_mismatch(conn, key: str) -> ApiError:
+    """The only writer of login_attempts: one completed credential mismatch.
+
+    Under the lock, prune the key's expired rows, re-count (attempts that completed while
+    this one was verifying count too), and either refuse with 429 (nothing recorded) or
+    record one failure stamped with the clock read under the lock and answer 401. A key
+    therefore never holds more than LOGIN_FAILURE_LIMIT rows inside the window.
+    """
+    async with conn.transaction():
+        clock, remaining = await _locked_window(conn, key)
+        await conn.execute(_PRUNE_ATTEMPTS, (key, clock, LOGIN_WINDOW_SECONDS))
+        if is_blocked(len(remaining)):
+            return _rate_limited(remaining)
+        await conn.execute(_RECORD_FAILURE, (key, clock))
+    return unauthenticated()
+
+
+async def login(request: Request) -> JSONResponse:
+    # Order: body (400), rate limit (429), credentials (401).
+    body = await read_json_object(request, LoginBody)
+
+    # No account can have such an email, and Postgres cannot store NUL or index
+    # arbitrarily long keys: fail without touching the database, never counted (O2 open).
+    if len(body.email) > MAX_EMAIL_LENGTH or "\x00" in body.email:
+        raise unauthenticated()
+
+    key = email_key(body.email)
+    pool = request.app.state.pool
+    async with pool.connection() as conn:
+        user_row = await _precheck(conn, key)
+
+    # Exactly one argon2 verification per attempt, with or without an account, outside any
+    # transaction and without a pooled connection. An oversized password cannot match any
+    # stored hash: it is a mismatch without hashing.
+    limiter = request.app.state.hash_limiter
+    matched = False
+    if len(body.password) <= MAX_PASSWORD_LENGTH:
+        if user_row is None:
+            await verify_password(request.app.state.dummy_password_hash, body.password, limiter)
+        else:
+            matched = await verify_password(user_row[4], body.password, limiter)
+
+    if not matched:
+        async with pool.connection() as conn:
+            raise await _record_mismatch(conn, key)
+
+    # Success never reads or writes login_attempts: if the session insert fails, the
+    # transaction rolls back and no failed login exists.
+    user_id, email, name, created_at, _ = user_row
+    token, digest = new_session_token()
+    async with pool.connection() as conn:
+        async with conn.transaction():
+            await conn.execute(_INSERT_SESSION, (digest, user_id))
+
+    user = {"id": user_id, "email": email, "name": name, "created_at": created_at}
+    return JSONResponse({"user": user_json(user), "token": token})
+
+
+async def logout(request: Request) -> Response:
+    session = await authenticate_session(request)
+    # Any body is ignored, but read and dropped first so a client still writing
+    # it receives the response instead of a reset (see finding T1).
+    await discard_body(request)
+    async with request.app.state.pool.connection() as conn:
+        cur = await conn.execute(_REVOKE_SESSION, (session.token_digest,))
+        revoked = cur.rowcount
+    if revoked != 1:
+        # Revoked by a concurrent logout between authentication and this update.
+        raise unauthenticated()
+    return Response(status_code=204)

@@ -22,8 +22,10 @@ from dataclasses import dataclass, field
 
 import pytest
 
-from tests.db_assist import checked, db_sql  # noqa: F401  (db_sql is a fixture)
+from tests.db_assist import checked, db_sql, require_app_base_url  # noqa: F401  (db_sql is a fixture)
 from tests.http_harness import Request
+
+require_app_base_url()
 
 PASSWORD = "correct horse battery"
 UUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")

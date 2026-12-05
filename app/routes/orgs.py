@@ -1,4 +1,4 @@
-"""POST /api/orgs and GET /api/orgs/{orgId}.
+"""POST /api/orgs, GET /api/orgs (the caller's orgs, paginated) and GET /api/orgs/{orgId}.
 
 Handler order, top to bottom: authenticate (401), load the resource (404), check
 permission (403), parse the body (400), detect state conflicts (409).
@@ -16,6 +16,7 @@ from app.auth import authenticate
 from app.errors import ApiError
 from app.http import StrictBody, format_timestamp, read_json_object
 from app.orgs import ANY_ROLE, OWNER, require_member
+from app.pagination import finish_page, read_page
 from app.validation import Label, Slug
 
 
@@ -46,6 +47,16 @@ _INSERT_MEMBERSHIP = "INSERT INTO memberships (org_id, user_id, role) VALUES (%s
 
 _SELECT_ORG = "SELECT id, name, slug, created_at FROM organizations WHERE id = %s"
 
+# The caller's orgs, oldest org first (internal seq), with the caller's role in each.
+_MY_ORGS_PAGE = """
+SELECT o.id, o.name, o.slug, o.created_at, m.role, o.seq
+FROM memberships m
+JOIN organizations o ON o.id = m.org_id
+WHERE m.user_id = %s AND o.seq > %s
+ORDER BY o.seq
+LIMIT %s
+"""
+
 
 async def create_org(request: Request) -> JSONResponse:
     user = await authenticate(request)
@@ -74,3 +85,20 @@ async def get_org(request: Request) -> JSONResponse:
         row = await cur.fetchone()
     org = dict(zip(("id", "name", "slug", "created_at"), row))
     return JSONResponse({"org": org_json(org, role)})
+
+
+def _my_org_json(row: tuple) -> dict[str, str]:
+    org = dict(zip(("id", "name", "slug", "created_at"), row[:4]))
+    return org_json(org, row[4])
+
+
+async def list_my_orgs(request: Request) -> JSONResponse:
+    user = await authenticate(request)
+    scope = f"me-orgs:{user['id']}"
+    page = read_page(request, scope)
+    async with request.app.state.pool.connection() as conn:
+        cur = await conn.execute(_MY_ORGS_PAGE, (user["id"], page.after, page.limit + 1))
+        rows = await cur.fetchall()
+    return JSONResponse(
+        finish_page(request, scope, page, rows, seq_of=lambda r: r[5], to_json=_my_org_json)
+    )

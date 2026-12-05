@@ -6,8 +6,9 @@ Create-order handler order (this is the spec's precedence 401, 404, 400, 409):
 3. replay: a stored record for (caller, key) with the same fingerprint is returned verbatim;
 4. the event must exist and be published (404);
 5. raise the held 400;
-6. expire this event's overdue holds (own short transaction), then ONE transaction (both
-   rerun from the start if Postgres aborts them as a deadlock victim, app/txretry.py):
+6. expire every overdue hold on the requested ticket types (short batches, looped until none
+   remain), then ONE transaction (both rerun from the start if Postgres aborts them as a
+   deadlock victim, app/txretry.py):
    a. advisory lock on (caller, key); re-check the record (replay, or remember a conflict);
    b. event row FOR SHARE (cancel and edits take FOR NO KEY UPDATE), still published or 404;
    c. the requested ticket-type rows FOR NO KEY UPDATE in ascending id, one statement:
@@ -28,6 +29,7 @@ from typing import Annotated
 from pydantic import AfterValidator
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
+from starlette.routing import Route
 
 from app import idempotency
 from app.auth import authenticate
@@ -40,7 +42,7 @@ from app.orders import ORDER_COLUMNS, issue_tickets, order_with_tickets
 from app.orgs import ANY_ROLE, not_found, require_member
 from app.validation import is_well_formed_id
 
-MAX_LINES = 100
+EXPIRY_BATCH = 100
 
 
 def _positive(value: int) -> int:
@@ -49,9 +51,12 @@ def _positive(value: int) -> int:
     return value
 
 
-def _line_count(value: list) -> list:
-    if not 1 <= len(value) <= MAX_LINES:
-        raise ValueError(f"must hold 1 to {MAX_LINES} lines")
+def _non_empty(value: list) -> list:
+    # No cap on the number of raw lines: lines are merged per ticket type before anything
+    # else, so [A x 101] and 101 lines of [A x 1] are the same request; the 1 MiB body
+    # limit bounds the work.
+    if not value:
+        raise ValueError("must hold at least one line")
     return value
 
 
@@ -61,7 +66,7 @@ class OrderLine(StrictBody):
 
 
 class CreateOrderBody(StrictBody):
-    items: Annotated[list[OrderLine], AfterValidator(_line_count)]
+    items: Annotated[list[OrderLine], AfterValidator(_non_empty)]
 
 
 def _sold_out() -> ApiError:
@@ -100,6 +105,24 @@ FROM orders o WHERE id = %s
 """
 
 
+async def expire_overdue_holds(pool, ticket_type_ids: list[str]) -> None:
+    """Expire every overdue pending order holding one of these types, batch by batch.
+
+    Each batch is its own short transaction (rerun if chosen as a deadlock victim); the loop
+    ends when a batch comes back short. Orders a concurrent pay or cancel holds are skipped:
+    that transaction judges their expiry itself.
+    """
+
+    async def batch(conn) -> int:
+        async with conn.transaction():
+            return await expire_due_orders(
+                conn, ticket_type_ids=ticket_type_ids, limit=EXPIRY_BATCH
+            )
+
+    while await with_deadlock_retry(pool, batch) == EXPIRY_BATCH:
+        pass
+
+
 async def _place(
     conn, user, key: str, event_id: str, canonical_lines: dict[str, int],
     request_fingerprint: bytes, hold_seconds: int,
@@ -119,6 +142,8 @@ async def _place(
         cur = await conn.execute(_LOCK_EVENT_SHARE, (event_id,))
         event = await cur.fetchone()
         if event is None:
+            # SLICE 4 (event cancel): the record was re-checked under the advisory lock in
+            # (a), so a same-key winner is already replayed above; keep that order.
             raise not_found()
         _org_id, starts_at = event
 
@@ -227,6 +252,9 @@ async def create_order(request: Request) -> Response:
     async with pool.connection() as conn:
         cur = await conn.execute(_PUBLISHED_EVENT, (event_id,))
         if await cur.fetchone() is None:
+            # SLICE 4 (event cancel): before this 404, look the (caller, key) record up once
+            # more; a same-key request may have committed its 201 after step 3 and before the
+            # event was cancelled, and the client must get that replay, not a 404.
             raise not_found()
 
     # 5. The held 400.
@@ -236,12 +264,9 @@ async def create_order(request: Request) -> Response:
     if any(not is_well_formed_id(tt) for tt in canonical_lines):
         raise ApiError(400, "validation_error", "A ticket type does not belong to this event")
 
-    # 6. Scoped expiry, so an already expired hold never causes a false sold_out.
-    async def expire(conn) -> None:
-        async with conn.transaction():
-            await expire_due_orders(conn, event_id=event_id)
-
-    await with_deadlock_retry(pool, expire)
+    # 6. Release every overdue hold on the requested types, so an already expired hold never
+    #    causes a false sold_out (however many other overdue orders the event has).
+    await expire_overdue_holds(pool, sorted(canonical_lines))
 
     return await with_deadlock_retry(
         pool,
@@ -257,13 +282,24 @@ async def get_order(request: Request) -> JSONResponse:
     if not is_well_formed_id(order_id):
         raise not_found()
     async with request.app.state.pool.connection() as conn:
-        cur = await conn.execute(_SELECT_ORDER_FOR_VIEW, (order_id,))
-        row = await cur.fetchone()
-        if row is None:
-            raise not_found()
-        order_row, org_id = row[:-1], row[-1]
-        if order_row[1] != user["id"]:
-            # Not the buyer: owners and staff of the event's org may view; anyone else 404.
-            await require_member(conn, org_id, user, ANY_ROLE)
-        payload = await order_with_tickets(conn, order_row)
+        # One snapshot for the order, its items and its tickets, so a pay committing in
+        # between can never show a `paid` order without tickets or the reverse.
+        async with conn.transaction():
+            await conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+            cur = await conn.execute(_SELECT_ORDER_FOR_VIEW, (order_id,))
+            row = await cur.fetchone()
+            if row is None:
+                raise not_found()
+            order_row, org_id = row[:-1], row[-1]
+            if order_row[1] != user["id"]:
+                # Not the buyer: owners and staff of the event's org may view; anyone else 404.
+                await require_member(conn, org_id, user, ANY_ROLE)
+            payload = await order_with_tickets(conn, order_row)
     return JSONResponse(payload)
+
+
+# Mounted under /api by app.routes (one `*ORDER_ROUTES,` line there).
+ORDER_ROUTES = [
+    Route("/events/{event_id}/orders", create_order, methods=["POST"]),
+    Route("/orders/{order_id}", get_order, methods=["GET"]),
+]

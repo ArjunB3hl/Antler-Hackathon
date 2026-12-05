@@ -17,8 +17,10 @@ from threading import Barrier
 
 import pytest
 
-from tests.db_assist import checked, db_sql  # noqa: F401  (db_sql is a fixture)
+from tests.db_assist import checked, db_sql, require_app_base_url  # noqa: F401  (db_sql is a fixture)
 from tests.http_harness import Request
+
+require_app_base_url()
 
 PASSWORD = "correct horse battery"
 ORDER_KEYS = {
@@ -390,13 +392,12 @@ def test_key_bounds_are_accepted(local_api, shop):
         {"items": [{"ticket_type_id": "TT"}]},
         {"items": [{"ticket_type_id": "TT", "quantity": 1, "price_cents": 0}]},
         {"items": [{"ticket_type_id": "TT", "quantity": 1}], "total_cents": 0},
-        {"items": [{"ticket_type_id": "TT", "quantity": 1}] * 101},
         {"items": [{"ticket_type_id": 5, "quantity": 1}]},
         [],
     ],
     ids=[
         "empty", "no-lines", "not-a-list", "zero", "negative", "bool", "float", "string",
-        "no-type", "no-quantity", "extra-line-field", "extra-field", "101-lines", "number-id", "array",
+        "no-type", "no-quantity", "extra-line-field", "extra-field", "number-id", "array",
     ],
 )
 def test_bad_body_is_400(local_api, shop, body):
@@ -498,6 +499,16 @@ def test_sales_closed_comes_before_sold_out(local_api, shop):
 # --- expired holds (database-assisted: the hold time is 10 minutes) ------------------------------
 
 
+def holds_reconcile(db_sql, *tts: str) -> bool:
+    """Every type's `held` equals the units of its pending orders."""
+    ids = ", ".join(f"'{checked(t)}'" for t in tts)
+    return db_sql(
+        "SELECT bool_and(t.held = coalesce((SELECT sum(i.quantity) FROM order_items i "
+        "JOIN orders o ON o.id = i.order_id WHERE i.ticket_type_id = t.id "
+        f"AND o.status = 'pending'), 0)) FROM ticket_types t WHERE t.id IN ({ids})"
+    ) == "t"
+
+
 def expire_now(db_sql, order_id: str) -> None:
     db_sql(f"UPDATE orders SET expires_at = now() - interval '1 second' WHERE id = '{checked(order_id)}'")
 
@@ -534,6 +545,7 @@ def test_db_assisted_sweeping_crossed_holds_during_opposite_order_creates_never_
         )
         assert (left.status, right.status) == (201, 201)
     assert shop.remaining(tt_a) == 480 and shop.remaining(tt_b) == 480
+    assert holds_reconcile(db_sql, tt_a, tt_b)
     event = checked(shop.event_id)
     assert db_sql(
         f"SELECT count(*) FROM orders WHERE event_id = '{event}' AND status = 'pending' AND user_id = '{checked(z.id)}'"
@@ -578,3 +590,73 @@ def test_db_assisted_a_free_order_sells_without_a_hold_or_ledger_entry(local_api
     assert db_sql(f"SELECT sold || ',' || held FROM ticket_types WHERE id = '{checked(tt)}'") == "3,0"
     assert db_sql(f"SELECT count(*) FROM ledger_entries WHERE order_id = '{order_id}'") == "0"
     assert db_sql(f"SELECT count(*) FROM tickets WHERE order_id = '{order_id}'") == "3"
+
+
+# --- review findings on step A (Astra) ------------------------------------------------------------
+
+
+def test_one_line_of_n_and_n_unit_lines_are_the_same_request(local_api, shop):
+    (tt,) = published(shop, 500, max_per_order=200)
+    buyer = register(local_api)
+    whole = order(local_api, buyer, shop.event_id, [line(tt, 150)], key="split-150")
+    assert whole.status == 201
+    split = order(local_api, buyer, shop.event_id, [line(tt)] * 150, key="split-150")
+    assert split.status == 201 and split.body == whole.body
+    assert shop.remaining(tt) == 350
+    # And the split form is accepted on its own, first.
+    other = order(local_api, buyer, shop.event_id, [line(tt)] * 150, key="split-first")
+    assert other.status == 201
+    assert other.json()["order"]["items"] == [{"ticket_type_id": tt, "quantity": 150, "unit_price_cents": 1000}]
+
+
+def test_db_assisted_the_only_expired_hold_beyond_a_hundred_other_overdue_orders(local_api, shop, db_sql):
+    tt_other, tt_wanted = published(shop, 1000, 1)
+    first, second = register(local_api), register(local_api)
+    held = order(local_api, first, shop.event_id, [line(tt_wanted)])
+    assert held.status == 201
+    expire_now(db_sql, held.json()["order"]["id"])
+    # 120 more overdue pending orders on the other type of the same event, with ids that sort
+    # before any random UUID, so an event-wide batch of 100 never reaches the wanted hold.
+    prefix = f"00000000-{uuid.uuid4().hex[:4]}-4000-8000-"
+    owner, event, other = checked(shop.owner.id), checked(shop.event_id), checked(tt_other)
+    db_sql(
+        "WITH new AS (SELECT '" + prefix + "' || lpad(n::text, 12, '0') AS id "
+        "FROM generate_series(1, 120) AS n), "
+        "o AS (INSERT INTO orders (id, user_id, event_id, status, total_cents, expires_at) "
+        f"SELECT id, '{owner}', '{event}', 'pending', 1000, now() - interval '1 minute' FROM new "
+        "RETURNING id), "
+        "i AS (INSERT INTO order_items (order_id, ticket_type_id, quantity, unit_price_cents) "
+        f"SELECT id, '{other}', 1, 1000 FROM o RETURNING 1) "
+        f"UPDATE ticket_types SET held = held + (SELECT count(*) FROM i) WHERE id = '{other}'"
+    )
+    reply = order(local_api, second, shop.event_id, [line(tt_wanted)])
+    assert reply.status == 201
+    assert db_sql(f"SELECT sold || ',' || held FROM ticket_types WHERE id = '{checked(tt_wanted)}'") == "0,1"
+    assert holds_reconcile(db_sql, tt_other, tt_wanted)
+
+
+@pytest.fixture
+def staff_of(db_sql):
+    def make(org_id: str, user: User) -> None:
+        db_sql(
+            "INSERT INTO memberships (org_id, user_id, role) "
+            f"VALUES ('{checked(org_id)}', '{checked(user.id)}', 'staff')"
+        )
+
+    return make
+
+
+def test_db_assisted_staff_of_the_events_org_may_read_an_order_staff_elsewhere_may_not(
+    local_api, shop, staff_of
+):
+    (tt,) = published(shop, 5)
+    created = order(local_api, register(local_api), shop.event_id, [line(tt)])
+    path = f"/api/orders/{created.json()['order']['id']}"
+    same, elsewhere = register(local_api), register(local_api)
+    staff_of(shop.org_id, same)
+    reply = local_api.send(Request("POST", "/api/orgs", {"name": "Other", "slug": f"o-{uuid.uuid4().hex[:16]}"},
+                                   shop.owner.auth()))
+    staff_of(reply.json()["org"]["id"], elsewhere)
+    seen = local_api.send(Request("GET", path, headers=same.auth()))
+    assert seen.status == 200 and seen.json() == created.json()
+    assert_error(local_api.send(Request("GET", path, headers=elsewhere.auth())), 404, "not_found")

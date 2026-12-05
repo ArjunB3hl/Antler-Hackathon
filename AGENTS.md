@@ -12,6 +12,17 @@ Astra leads defensive security review in the Codex chat. Review Fable’s propos
 
 Fable assigns all remaining implementation, tests, documentation and fixes to the named Opus 5.5 High `writer`. Keep the writer and acceptance tester in separate threads. Astra reviews the returned diff. Sol remains available as the Codex `builder` when Arjun assigns it a slice. Give each slice one writer and hand over the current diff before transferring ownership. Fable delegates independent acceptance checks to the named Opus `tester`. Give Opus only the original rule and Arjun’s settled decisions for its prediction. Afterward give it the build reference and disposable fixtures for observation.
 
+### T3 subagent speed
+
+For each Gatehouse child, launch with T3 `delegate_task` and set the assigned model and its `target.options` explicitly. Use these values for implementation, independent testing and re-reviews.
+
+| Assigned model | `target.options` |
+| --- | --- |
+| Claude Opus 5.5 (`claude-opus-5-5`) | `{"effort":"high","fastMode":true}` |
+| Codex Sol 6.2 (`gpt-6.2-sol`) | `{"reasoningEffort":"high","serviceTier":"priority"}` |
+
+For another assigned model, check `orchestrator_capabilities` for that model’s Fast option. If the provider rejects Fast or requires a billing change, report it to Arjun. Keep existing assignments and let active turns finish.
+
 Read `event/spec.md` and any later organizer addenda in `event/` before changing Gatehouse. Keep the original brief verbatim. Save each published addendum in a separate dated file and link it from the README. Record settled judgments in `DECISIONS.md`.
 
 Gatehouse exposes an API on port 8080 with routes under `/api`. Exercise it through HTTP. Build from the published contract, including its mock payment rules. Use the sequence in `README.md` and the role prompts in `HARNESS.md`.
@@ -26,6 +37,6 @@ At the twist, identify a changed outcome and an earlier behavior that still appl
 
 ## When a judge finds an issue
 
-Gemini Neo reports independent public-API observations to Arjun for relay to Fable. Fable tracks each finding by case ID and candidate commit. Confirm the running build and the cited spec rule first. Route a product mismatch to the Opus writer for a regression test and fix. Route suspected security or money-integrity findings to Astra for read-only review as well. Send environment or fixture failures to the owner of the failing setup. Arjun settles ambiguous rules in `DECISIONS.md`.
+Gemini Neon reports independent public-API observations to Arjun for relay to Fable. Fable tracks each finding by case ID and candidate commit. Confirm the running build and the cited spec rule first. Route a product mismatch to the Opus writer for a regression test and fix. Route suspected security or money-integrity findings to Astra for read-only review as well. Send environment or fixture failures to the owner of the failing setup. Arjun settles ambiguous rules in `DECISIONS.md`.
 
 Fable hands Gemini the fix SHA and matching service URL. Gemini reruns the original case with fresh fixtures and checks an adjacent behavior. Keep the finding open until the independent retest passes, and record both commits and the evidence. See the [judge handoff](HARNESS.md#judge-findings-and-retests).

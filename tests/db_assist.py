@@ -62,22 +62,35 @@ def db_sql():
     return run
 
 
-@pytest.fixture
-def service_logs():
-    """`service_logs(service, since) -> text` of the stack under test. Skips when GATEHOUSE_COMPOSE is unset.
+def count_markers(text: str, markers: tuple[str, ...]) -> int:
+    """How many times any marker occurs in `text`. Only the count ever leaves this function."""
+    return sum(text.count(marker) for marker in markers)
 
-    Callers only search the text; they never print it.
+
+def assert_no_markers(where: str, count: int) -> None:
+    """Fail with a sanitized message (a count and a place, never text or markers)."""
+    if count:
+        pytest.fail(f"{count} forbidden marker occurrence(s) found in {where}", pytrace=False)
+
+
+@pytest.fixture
+def log_marker_count():
+    """`log_marker_count(service, markers, since) -> int` for the stack under test.
+
+    The raw log text stays inside this fixture; callers get only a count. Skips when
+    GATEHOUSE_COMPOSE is unset.
     """
     prefix = compose_prefix()
     if prefix is None:
         pytest.skip(SKIP_REASON)
 
-    def run(service: str, since: str = "15m") -> str:
+    def run(service: str, markers: tuple[str, ...], since: str = "15m") -> int:
         result = subprocess.run(
             [*prefix, "logs", "--no-color", "--since", since, service],
             cwd=REPO_ROOT, capture_output=True, text=True, timeout=60,
         )
-        assert result.returncode == 0, "compose logs failed"
-        return result.stdout + result.stderr
+        if result.returncode != 0:
+            pytest.fail("compose logs failed", pytrace=False)
+        return count_markers(result.stdout + result.stderr, markers)
 
     return run

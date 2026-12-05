@@ -15,7 +15,9 @@ import uuid
 
 import pytest
 
-from tests.db_assist import checked, db_sql, require_app_base_url, service_logs  # noqa: F401
+from tests.db_assist import (  # noqa: F401  (db_sql and log_marker_count are fixtures)
+    assert_no_markers, checked, count_markers, db_sql, log_marker_count, require_app_base_url,
+)
 from tests.http_harness import Request
 from tests.orders_assist import (  # noqa: F401  (shop and staff_of are fixtures)
     TICKET_KEYS, assert_error, expire_now, line, order, published, register, send_many, shop,
@@ -196,15 +198,29 @@ def test_malformed_pay_body_is_validation_error(local_api, shop, body):
     assert no_card_in(reply)
 
 
-def test_db_assisted_no_card_number_in_logs(local_api, shop, service_logs):
+CARD_MARKERS = (SUCCESS, DECLINE, "4242424242424241")
+
+
+def test_db_assisted_no_card_number_in_logs(local_api, shop, log_marker_count):
     (tt,) = published(shop, 5)
     buyer = register(local_api)
-    for card in (DECLINE, SUCCESS, "4242424242424241"):
+    for card, status in ((DECLINE, 402), (SUCCESS, 200), ("4242424242424241", 400)):
         o = pending_order(local_api, shop, buyer, line(tt))
-        pay(local_api, buyer, o["id"], card)
+        assert pay(local_api, buyer, o["id"], card).status == status  # the probe ran as intended
     for service in ("api", "db"):
-        text = service_logs(service)
-        assert SUCCESS not in text and DECLINE not in text and "4242424242424241" not in text
+        found = log_marker_count(service, CARD_MARKERS)
+        assert_no_markers(f"{service} logs", found)
+
+
+def test_the_log_scan_reports_only_a_sanitized_count():
+    planted = "line one\nPOST /api/orders/x/pay card=" + SUCCESS + " trailing\n"
+    found = count_markers(planted, CARD_MARKERS)
+    assert found == 1
+    with pytest.raises(pytest.fail.Exception) as failure:
+        assert_no_markers("synthetic logs", found)
+    message = str(failure.value)
+    assert message == "1 forbidden marker occurrence(s) found in synthetic logs"
+    assert all(marker not in message for marker in CARD_MARKERS)
 
 
 # --- expiry at pay time (the order still says pending) -----------------------------------------
@@ -281,3 +297,72 @@ def test_db_assisted_create_order_racing_add_ticket_type(local_api, shop, send_t
         assert (left.status, right.status) == (201, 201)
     assert deadlocks(db_sql, settle=True) == before
     assert shop.remaining(tt) == 150
+
+
+# --- reads and cancellation racing pay ---------------------------------------------------------
+
+
+def test_reads_racing_pay_see_only_the_whole_before_or_the_whole_after(local_api, shop):
+    (tt,) = published(shop, 100, max_per_order=3)
+    buyer = register(local_api)
+    for _ in range(10):
+        o = pending_order(local_api, shop, buyer, line(tt, 3))
+        path = f"/api/orders/{o['id']}"
+        replies = send_many(local_api, [
+            Request("POST", f"{path}/pay", {"card_number": SUCCESS}, buyer.auth()),
+            *[Request("GET", path, headers=buyer.auth()) for _ in range(9)],
+        ])
+        assert replies[0].status == 200
+        for reply in replies[1:]:
+            assert reply.status == 200
+            seen = reply.json()
+            state = (seen["order"]["status"], len(seen["tickets"]), seen["order"]["card_last4"])
+            assert state in {("pending", 0, None), ("paid", 3, "4242")}
+
+
+SIMULATED_EVENT_CANCEL = """
+BEGIN;
+SELECT 1 FROM events WHERE id = '{event}' FOR NO KEY UPDATE;
+SELECT pg_sleep(0.2);
+SELECT id FROM orders WHERE event_id = '{event}' ORDER BY id FOR NO KEY UPDATE;
+UPDATE ticket_types t SET held = t.held - h.units
+FROM (SELECT i.ticket_type_id, sum(i.quantity)::int AS units FROM order_items i
+      JOIN orders o ON o.id = i.order_id
+      WHERE o.event_id = '{event}' AND o.status = 'pending' GROUP BY i.ticket_type_id) h
+WHERE t.id = h.ticket_type_id;
+UPDATE orders SET status = 'cancelled' WHERE event_id = '{event}' AND status = 'pending';
+UPDATE events SET status = 'cancelled' WHERE id = '{event}';
+COMMIT;
+"""
+
+
+def test_db_assisted_pay_racing_an_event_cancellation_never_deadlocks(local_api, shop, db_sql):
+    """Stands in for the refunds-waitlist writer's cascade (event FOR NO KEY UPDATE, then the
+    event's orders ascending, then ticket types) until their route arrives through integration."""
+    import threading
+    import time as _time
+
+    from tests.orders_assist import new_event, publish as publish_event
+
+    buyer = register(local_api)
+    before = deadlocks(db_sql)
+    outcomes = []
+    for _ in range(6):
+        event = new_event(local_api, shop.owner, shop.org_id)
+        tt = shop.ticket_type(10, event_id=event)
+        publish_event(local_api, shop.owner, shop.org_id, event)
+        o = order(local_api, buyer, event, [line(tt, 2)])
+        assert o.status == 201
+        order_id = o.json()["order"]["id"]
+        cancel = threading.Thread(target=db_sql, args=(SIMULATED_EVENT_CANCEL.format(event=checked(event)),))
+        cancel.start()
+        _time.sleep(0.6)  # psql through docker compose exec takes a moment to start
+        paid = pay(local_api, buyer, order_id)
+        cancel.join()
+        assert paid.status in (200, 409)
+        if paid.status == 409:
+            assert_error(paid, 409, "invalid_order_state")
+        status = get_order(local_api, buyer, order_id)["order"]["status"]
+        assert status == ("paid" if paid.status == 200 else "cancelled")
+        outcomes.append(paid.status)
+    assert deadlocks(db_sql, settle=True) == before

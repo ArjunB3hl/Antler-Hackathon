@@ -518,3 +518,73 @@ def test_db_assisted_staff_of_the_events_org_may_read_an_order_staff_elsewhere_m
     seen = local_api.send(Request("GET", path, headers=same.auth()))
     assert seen.status == 200 and seen.json() == created.json()
     assert_error(local_api.send(Request("GET", path, headers=elsewhere.auth())), 404, "not_found")
+
+
+# --- Astra's re-review of 814d5f5 -------------------------------------------------------------
+
+
+def test_db_assisted_a_due_hold_being_released_by_a_failing_basket_still_sells(
+    local_api, shop, send_together, db_sql
+):
+    published(shop, 1)
+    hoarder, blocker, loser, winner = (register(local_api) for _ in range(4))
+    for _ in range(20):
+        wanted, gone = shop.ticket_type(1), shop.ticket_type(1)
+        expire_now(db_sql, order(local_api, hoarder, shop.event_id, [line(wanted)]).json()["order"]["id"])
+        assert order(local_api, blocker, shop.event_id, [line(gone)]).status == 201  # not overdue
+        unfillable, single = send_together(
+            Request("POST", f"/api/events/{shop.event_id}/orders",
+                    {"items": [line(wanted), line(gone)]}, loser.auth(uuid.uuid4().hex)),
+            Request("POST", f"/api/events/{shop.event_id}/orders",
+                    {"items": [line(wanted)]}, winner.auth(uuid.uuid4().hex)),
+        )
+        assert_error(unfillable, 409, "sold_out")
+        assert single.status == 201
+        assert shop.remaining(wanted) == 0
+        assert holds_reconcile(db_sql, wanted, gone)
+
+
+def test_db_assisted_another_events_ticket_type_is_400_and_touches_nothing_there(local_api, shop, db_sql):
+    (foreign,) = published(shop, 3)
+    overdue = order(local_api, register(local_api), shop.event_id, [line(foreign)]).json()["order"]["id"]
+    expire_now(db_sql, overdue)
+    here = new_event(local_api, shop.owner, shop.org_id)
+    own = shop.ticket_type(3, event_id=here)
+    publish(local_api, shop.owner, shop.org_id, here)
+    buyer = register(local_api)
+    for items in ([line(foreign)], [line(own), line(foreign)]):
+        assert_error(order(local_api, buyer, here, items), 400, "validation_error")
+    assert db_sql(f"SELECT status FROM orders WHERE id = '{checked(overdue)}'") == "pending"
+    assert db_sql(f"SELECT sold || ',' || held FROM ticket_types WHERE id = '{checked(foreign)}'") == "0,1"
+
+
+def test_db_assisted_more_than_a_hundred_matching_overdue_holds_are_all_released(local_api, shop, db_sql):
+    (tt,) = published(shop, 150)
+    owner, event, wanted = checked(shop.owner.id), checked(shop.event_id), checked(tt)
+    db_sql(
+        "WITH o AS (INSERT INTO orders (id, user_id, event_id, status, total_cents, expires_at) "
+        f"SELECT gen_random_uuid()::text, '{owner}', '{event}', 'pending', 1000, "
+        "now() - interval '1 minute' FROM generate_series(1, 150) RETURNING id), "
+        "i AS (INSERT INTO order_items (order_id, ticket_type_id, quantity, unit_price_cents) "
+        f"SELECT id, '{wanted}', 1, 1000 FROM o RETURNING 1) "
+        f"UPDATE ticket_types SET held = held + (SELECT count(*) FROM i) WHERE id = '{wanted}'"
+    )
+    assert shop.remaining(tt) == 0
+    assert order(local_api, register(local_api), shop.event_id, [line(tt)]).status == 201
+    assert shop.remaining(tt) == 149
+    assert db_sql(
+        f"SELECT count(*) FROM orders WHERE event_id = '{event}' AND status = 'expired'"
+    ) == "150"
+    assert holds_reconcile(db_sql, tt)
+
+
+def test_db_assisted_replay_wins_over_a_hidden_event(local_api, shop, db_sql):
+    (tt,) = published(shop, 5)
+    buyer = register(local_api)
+    first = order(local_api, buyer, shop.event_id, [line(tt)], key="before-cancel")
+    assert first.status == 201
+    db_sql(f"UPDATE events SET status = 'cancelled' WHERE id = '{checked(shop.event_id)}'")
+    again = order(local_api, buyer, shop.event_id, [line(tt)], key="before-cancel")
+    assert again.status == 201 and again.body == first.body
+    assert_error(order(local_api, buyer, shop.event_id, [line(tt)], key="after-cancel"), 404, "not_found")
+    assert_error(order(local_api, buyer, shop.event_id, [line(tt, 2)], key="before-cancel"), 404, "not_found")

@@ -6,8 +6,8 @@ Create-order handler order (this is the spec's precedence 401, 404, 400, 409):
 3. replay: a stored record for (caller, key) with the same fingerprint is returned verbatim;
 4. the event must exist and be published (404);
 5. raise the held 400;
-6. expire every overdue hold on the requested ticket types (short batches, looped until none
-   remain), then ONE transaction (both rerun from the start if Postgres aborts them as a
+6. expire every overdue hold of this event on the requested ticket types (short batches with
+   blocking locks, looped until none remain), then ONE transaction (both rerun from the start if Postgres aborts them as a
    deadlock victim, app/txretry.py):
    a. advisory lock on (caller, key); re-check the record (replay, or remember a conflict);
    b. event row FOR SHARE (cancel and edits take FOR NO KEY UPDATE), still published or 404;
@@ -37,7 +37,7 @@ from app.errors import ApiError
 from app.http import StrictBody, read_json_object
 from app.identity import email_key
 from app.txretry import with_deadlock_retry
-from app.inventory import expire_due_orders, expire_order
+from app.inventory import expire_due_holds_for, expire_order
 from app.orders import ORDER_COLUMNS, issue_tickets, order_with_tickets
 from app.orgs import ANY_ROLE, forbidden, not_found, require_member
 from app.validation import is_well_formed_id
@@ -105,21 +105,21 @@ FROM orders o WHERE id = %s
 """
 
 
-async def expire_overdue_holds(pool, ticket_type_ids: list[str]) -> None:
-    """Expire every overdue pending order holding one of these types, batch by batch.
+async def expire_overdue_holds(pool, event_id: str, ticket_type_ids: list[str]) -> None:
+    """Expire every overdue pending order of this event holding one of these types.
 
-    Each batch is its own short transaction (rerun if chosen as a deadlock victim); the loop
-    ends when a batch comes back short. Orders a concurrent pay or cancel holds are skipped:
-    that transaction judges their expiry itself.
+    Short batches, each its own transaction (rerun if chosen as a deadlock victim), until a
+    batch finds none. The locks wait for a hold another request is busy releasing, so this
+    request never sees a stale hold and answers a false sold_out.
     """
 
     async def batch(conn) -> int:
         async with conn.transaction():
-            return await expire_due_orders(
-                conn, ticket_type_ids=ticket_type_ids, limit=EXPIRY_BATCH
+            return await expire_due_holds_for(
+                conn, event_id=event_id, ticket_type_ids=ticket_type_ids, limit=EXPIRY_BATCH
             )
 
-    while await with_deadlock_retry(pool, batch) == EXPIRY_BATCH:
+    while await with_deadlock_retry(pool, batch):
         pass
 
 
@@ -142,10 +142,10 @@ async def _place(
         cur = await conn.execute(_LOCK_EVENT_SHARE, (event_id,))
         event = await cur.fetchone()
         if event is None:
-            # SLICE 4 (event cancel): the record was re-checked under the advisory lock in
-            # (a), so a same-key winner is already replayed above; keep that order.
+            # The record was re-checked under the advisory lock in (a), so a same-key winner
+            # is already replayed above and none can commit while the lock is held.
             raise not_found()
-        _org_id, starts_at = event
+        org_id, starts_at = event
 
         # c. The ticket-type rows, ascending id, one statement.
         ids = sorted(canonical_lines)
@@ -204,6 +204,11 @@ async def _place(
                 holder_name=user["name"],
             )
         payload = await order_with_tickets(conn, order_row)
+        if free:
+            # WEBHOOK (open, Fable/Arjun): does an order created `paid` at a zero total fire
+            # order.paid? If yes: record_event(conn, org_id=org_id, event_type="order.paid",
+            #                                  data={"order": payload["order"]})
+            pass
         text = JSONResponse(payload).body.decode("utf-8")
         await idempotency.store(conn, user["id"], key, request_fingerprint, 201, text, order_id)
 
@@ -252,9 +257,13 @@ async def create_order(request: Request) -> Response:
     async with pool.connection() as conn:
         cur = await conn.execute(_PUBLISHED_EVENT, (event_id,))
         if await cur.fetchone() is None:
-            # SLICE 4 (event cancel): before this 404, look the (caller, key) record up once
-            # more; a same-key request may have committed its 201 after step 3 and before the
-            # event was cancelled, and the client must get that replay, not a 404.
+            # The event is hidden (cancelled, unpublished) or unknown. A same-key request may
+            # have committed its 201 after step 3 and before the event changed: that replay
+            # still wins over the 404.
+            if held_error is None:
+                stored = await idempotency.lookup(conn, user["id"], key)
+                if stored is not None and stored.fingerprint == request_fingerprint:
+                    return stored.response()
             raise not_found()
 
     # 5. The held 400.
@@ -266,7 +275,7 @@ async def create_order(request: Request) -> Response:
 
     # 6. Release every overdue hold on the requested types, so an already expired hold never
     #    causes a false sold_out (however many other overdue orders the event has).
-    await expire_overdue_holds(pool, sorted(canonical_lines))
+    await expire_overdue_holds(pool, event_id, sorted(canonical_lines))
 
     return await with_deadlock_retry(
         pool,
@@ -315,8 +324,10 @@ def _invalid_state() -> ApiError:
 
 
 _ORDER_OWNERSHIP = (
-    "SELECT o.user_id, e.org_id FROM orders o JOIN events e ON e.id = o.event_id WHERE o.id = %s"
+    "SELECT o.user_id, e.org_id, o.event_id FROM orders o JOIN events e ON e.id = o.event_id "
+    "WHERE o.id = %s"
 )
+_LOCK_ORDER_EVENT = "SELECT 1 FROM events WHERE id = %s FOR SHARE"
 _LOCK_ORDER = f"SELECT {ORDER_COLUMNS} FROM orders WHERE id = %s FOR NO KEY UPDATE"
 _ITEMS_FOR_PAY = (
     "SELECT ticket_type_id, quantity, unit_price_cents FROM order_items "
@@ -334,8 +345,10 @@ _INSERT_LEDGER = (
 )
 
 
-async def load_own_order(request: Request, user) -> tuple[str, str]:
-    """Pay and cancel: (order_id, org_id) when the caller is the buyer.
+async def load_own_order(request: Request, user) -> tuple[str, str, str]:
+    """Pay and cancel: (order_id, org_id, event_id) when the caller is the buyer.
+
+    An order's event and the event's org never change, so a plain read is enough here.
 
     Unknown or malformed id, or a caller who is neither the buyer nor an owner or staff of
     the event's org -> 404; an owner or staff member who is not the buyer -> 403.
@@ -348,17 +361,23 @@ async def load_own_order(request: Request, user) -> tuple[str, str]:
         row = await cur.fetchone()
         if row is None:
             raise not_found()
-        buyer_id, org_id = row
+        buyer_id, org_id, event_id = row
         if buyer_id != user["id"]:
             await require_member(conn, org_id, user, ANY_ROLE)
             raise forbidden()
-    return order_id, org_id
+    return order_id, org_id, event_id
 
 
-async def _pay(conn, order_id: str, org_id: str, user, succeed: bool) -> Response:
-    """One transaction under the order's row lock (lock order: order -> ticket types)."""
+async def _pay(conn, order_id: str, org_id: str, event_id: str, user, succeed: bool) -> Response:
+    """One transaction. Lock order: event FOR SHARE -> order -> ticket types (ascending id).
+
+    The event lock comes first so an event-cancel cascade (event FOR NO KEY UPDATE, then
+    orders, then ticket types) and a pay never hold each other's next lock. The order's
+    status is judged only after its row lock: one the cascade cancelled answers 409.
+    """
     expired = False
     async with conn.transaction():
+        await conn.execute(_LOCK_ORDER_EVENT, (event_id,))
         cur = await conn.execute(_LOCK_ORDER, (order_id,))
         order_row = await cur.fetchone()
         status, expires_at = order_row[3], order_row[5]
@@ -399,14 +418,14 @@ async def _pay(conn, order_id: str, org_id: str, user, succeed: bool) -> Respons
 async def pay_order(request: Request) -> Response:
     """401 -> 404 -> 403 -> 400 -> 409/402, then one transaction under the order row lock."""
     user = await authenticate(request)
-    order_id, org_id = await load_own_order(request, user)
+    order_id, org_id, event_id = await load_own_order(request, user)
     body = await read_json_object(request, PayBody)
     card = body.card_number
     if not isinstance(card, str) or card not in (SUCCESS_CARD, DECLINE_CARD):
         raise ApiError(400, "invalid_card", "The card number is not valid")
     succeed = card == SUCCESS_CARD
     return await with_deadlock_retry(
-        request.app.state.pool, lambda conn: _pay(conn, order_id, org_id, user, succeed)
+        request.app.state.pool, lambda conn: _pay(conn, order_id, org_id, event_id, user, succeed)
     )
 
 

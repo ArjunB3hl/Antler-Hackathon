@@ -145,9 +145,10 @@ async def lock_event_of_order(conn: AsyncConnection, order_id: str, org_id: str)
     return row[0]
 
 
-# REF-01, decided by Arjun 2026-12-05: `{"ticket_ids": []}` on a pending or cancelled order is
-# 409 invalid_order_state; on any other order it keeps its 400. Scoped to those inputs.
-EMPTY_LIST_STATE_STATUSES = ("pending", "cancelled")
+# REF-01, decided by Arjun 2026-12-05 (final): `{"ticket_ids": []}` on a pending, cancelled or
+# expired order is 409 invalid_order_state; on any other order it keeps its 400. Scoped to those
+# inputs.
+EMPTY_LIST_STATE_STATUSES = ("pending", "cancelled", "expired")
 
 
 async def refuse_empty_refund(
@@ -156,7 +157,7 @@ async def refuse_empty_refund(
     """Inside the same transaction and locks as `refund_tickets`, for `{"ticket_ids": []}`.
 
     Returns the refusal to raise; never writes. The order row is locked so its status cannot
-    change under the decision. pending / cancelled -> the 409s in their usual order
+    change under the decision. pending / cancelled / expired -> the 409s in their usual order
     (idempotency_conflict, then invalid_order_state); any other status -> `empty_list`, the
     400 the body check produced (as built).
     """
@@ -169,7 +170,7 @@ async def refuse_empty_refund(
     if conflict is not None:
         return conflict
     problem = _state_checks(order_row, [])
-    assert problem is not None  # pending / cancelled are never refundable
+    assert problem is not None  # pending / cancelled / expired are never refundable
     return problem
 
 

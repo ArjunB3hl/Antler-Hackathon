@@ -45,7 +45,7 @@ import socket
 import ssl
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Any
@@ -59,6 +59,8 @@ MAX_ATTEMPTS = 5
 SEND_TIMEOUT_SECONDS = 5.0
 LEASE_SECONDS = 15  # > resolve (2 s) + send (5 s) budget, so a live send never loses its lease
 MAX_IN_FLIGHT = 16  # sends per worker process at once; also the sender thread count
+PER_ORG_IN_FLIGHT = 4  # of those, the most one organization may hold (a quarter)
+CLAIM_WINDOW_FACTOR = 8  # candidate rows looked at per free slot when claiming
 IDLE_POLL_SECONDS = 0.2
 POOL_MAX_SIZE = 4
 POOL_WAIT_SECONDS = 10.0  # < LEASE_SECONDS: a record that waits this long still holds its lease
@@ -201,22 +203,39 @@ def send_once(url: str, secret: str, body: str, allowed_hosts: tuple[str, ...],
 
 # --- claim and record (database) -------------------------------------------------------
 
+# Fair claiming (security audit, finding 2). The oldest due rows are read first, but rows of
+# organizations this worker is already sending PER_ORG_IN_FLIGHT deliveries for are skipped,
+# and within one claim the organizations take turns (each one's oldest row first, then each
+# one's second, ...). One tenant's backlog of slow or dead receivers can therefore hold at
+# most PER_ORG_IN_FLIGHT of this worker's MAX_IN_FLIGHT slots and can never keep another
+# tenant's due delivery from being claimed. A single organization still gets its rows oldest
+# first. The candidate window bounds the rows locked for the instant of the claim.
 _CLAIM = f"""
-WITH due AS (
-    SELECT d.id
-    FROM webhook_deliveries d
+WITH cand AS (
+    SELECT d.id, d.next_attempt_at, w.org_id
+    FROM webhook_deliveries d JOIN webhooks w ON w.id = d.webhook_id
     WHERE d.status = 'pending'
       AND d.next_attempt_at <= clock_timestamp()
       AND (d.lease_until IS NULL OR d.lease_until < clock_timestamp())
+      AND w.org_id <> ALL (%s)
     ORDER BY d.next_attempt_at
     LIMIT %s
-    FOR NO KEY UPDATE SKIP LOCKED
+    FOR NO KEY UPDATE OF d SKIP LOCKED
+),
+ranked AS (
+    SELECT id, next_attempt_at,
+           row_number() OVER (PARTITION BY org_id ORDER BY next_attempt_at, id) AS turn
+    FROM cand
+),
+due AS (
+    SELECT id FROM ranked WHERE turn <= %s ORDER BY turn, next_attempt_at, id LIMIT %s
 )
 UPDATE webhook_deliveries d
 SET lease_until = clock_timestamp() + interval '{LEASE_SECONDS} seconds', updated_at = now()
 FROM due, webhooks w, webhook_events e
 WHERE d.id = due.id AND w.id = d.webhook_id AND e.id = d.event_id
-RETURNING d.id, d.webhook_id, d.attempts, d.lease_until, w.url, w.secret, w.deleted_at IS NOT NULL, e.body
+RETURNING d.id, d.webhook_id, d.attempts, d.lease_until, w.url, w.secret, w.deleted_at IS NOT NULL,
+          e.body, w.org_id
 """
 
 _RECORD_OUTCOME = """
@@ -252,6 +271,7 @@ class Claim:
     secret: str = field(repr=False)
     webhook_deleted: bool
     body: str = field(repr=False)
+    org_id: str = ""
 
 
 def outcome_for(status_code: int | None, attempt: int, base: float) -> tuple[str, float]:
@@ -263,12 +283,25 @@ def outcome_for(status_code: int | None, attempt: int, base: float) -> tuple[str
     return "pending", retry_delay_seconds(attempt, base)
 
 
-async def claim_due(pool: Any, limit: int) -> list[Claim]:
+async def claim_due(pool: Any, limit: int, busy_orgs: Sequence[str] = ()) -> list[Claim]:
+    """Lease up to `limit` due deliveries, skipping the organizations in `busy_orgs` and
+    letting the others take turns (see _CLAIM)."""
+    per_org = min(limit, PER_ORG_IN_FLIGHT)
     async with pool.connection(timeout=POOL_WAIT_SECONDS) as conn:
         async with conn.transaction():
-            cur = await conn.execute(_CLAIM, (limit,))
+            cur = await conn.execute(
+                _CLAIM, (list(busy_orgs), limit * CLAIM_WINDOW_FACTOR, per_org, limit))
             rows = await cur.fetchall()
     return [Claim(*row) for row in rows]
+
+
+def busy_organizations(in_flight_orgs: Iterable[str]) -> list[str]:
+    """The organizations that already hold PER_ORG_IN_FLIGHT of this worker's send slots."""
+    counts: dict[str, int] = {}
+    for org_id in in_flight_orgs:
+        if org_id:
+            counts[org_id] = counts.get(org_id, 0) + 1
+    return sorted(org for org, n in counts.items() if n >= PER_ORG_IN_FLIGHT)
 
 
 async def record_outcome(pool: Any, claim: Claim, status_code: int | None, base: float) -> bool:
@@ -332,6 +365,12 @@ async def run_forever(pool_factory: Callable[[], Any]) -> None:
     pool = None
     backoff = 0.5
     in_flight: set[asyncio.Task] = set()
+    org_of: dict[asyncio.Task, str] = {}
+
+    def _done(task: asyncio.Task) -> None:
+        in_flight.discard(task)
+        org_of.pop(task, None)
+
     try:
         while True:
             try:
@@ -339,11 +378,13 @@ async def run_forever(pool_factory: Callable[[], Any]) -> None:
                     pool = pool_factory()
                     await pool.open(wait=False)
                 free = MAX_IN_FLIGHT - len(in_flight)
-                claims = await claim_due(pool, free) if free > 0 else []
+                busy = busy_organizations(org_of.values())
+                claims = await claim_due(pool, free, busy) if free > 0 else []
                 for claim in claims:
                     task = asyncio.create_task(_process_logged(pool, claim))
                     in_flight.add(task)
-                    task.add_done_callback(in_flight.discard)
+                    org_of[task] = claim.org_id
+                    task.add_done_callback(_done)
                 backoff = 0.5
                 if claims and len(claims) == free:
                     if in_flight and len(in_flight) >= MAX_IN_FLIGHT:

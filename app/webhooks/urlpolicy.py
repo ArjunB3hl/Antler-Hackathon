@@ -249,6 +249,12 @@ def resolve_host_blocking(host: str, port: int) -> list[IPAddress]:
     return addresses
 
 
+MAX_DELIVERY_LOOKUPS = 64
+_DELIVERY_LOOKUPS = threading.BoundedSemaphore(MAX_DELIVERY_LOOKUPS)
+MAX_REGISTRATION_LOOKUPS = 64  # running plus queued on the 16-thread registration resolver
+_REGISTRATION_LOOKUPS = threading.BoundedSemaphore(MAX_REGISTRATION_LOOKUPS)
+
+
 def resolve_with_timeout(host: str, port: int, timeout: float = RESOLVE_TIMEOUT_SECONDS) -> list[IPAddress]:
     """Resolve from a plain (non-async) thread, giving up after `timeout`. Raises ResolutionFailed.
 
@@ -257,6 +263,12 @@ def resolve_with_timeout(host: str, port: int, timeout: float = RESOLVE_TIMEOUT_
     clock starts when the lookup starts. A lookup that outlives the timeout finishes on its own.
     """
     outcome: dict[str, object] = {}
+    # At most MAX_DELIVERY_LOOKUPS lookup threads exist at once (security audit, finding 2):
+    # lookups that outlive their timeout keep their slot until getaddrinfo returns, so stalled
+    # names cannot pile up threads without bound. With no slot free the name counts as
+    # unresolved for this attempt (the delivery is retried on its normal schedule).
+    if not _DELIVERY_LOOKUPS.acquire(blocking=False):
+        raise ResolutionFailed()
 
     def lookup() -> None:
         try:
@@ -265,9 +277,15 @@ def resolve_with_timeout(host: str, port: int, timeout: float = RESOLVE_TIMEOUT_
             outcome["failed"] = True
         except Exception:
             outcome["failed"] = True
+        finally:
+            _DELIVERY_LOOKUPS.release()
 
     thread = threading.Thread(target=lookup, name="webhook-dns-delivery", daemon=True)
-    thread.start()
+    try:
+        thread.start()
+    except BaseException:
+        _DELIVERY_LOOKUPS.release()
+        raise
     thread.join(timeout)
     addresses = outcome.get("addresses")
     if thread.is_alive() or not addresses:
@@ -278,7 +296,22 @@ def resolve_with_timeout(host: str, port: int, timeout: float = RESOLVE_TIMEOUT_
 async def resolve_host(host: str, port: int, timeout: float = RESOLVE_TIMEOUT_SECONDS) -> list[IPAddress]:
     """Resolve without blocking the event loop. Raises ResolutionFailed (also on timeout)."""
     loop = asyncio.get_running_loop()
-    future = loop.run_in_executor(_RESOLVER, resolve_host_blocking, host, port)
+    # Bounded queue (finding 2): slow lookups hold their slot until getaddrinfo returns; with
+    # none free the name counts as unresolved now instead of queueing without limit.
+    if not _REGISTRATION_LOOKUPS.acquire(blocking=False):
+        raise ResolutionFailed()
+
+    def lookup() -> list[IPAddress]:
+        try:
+            return resolve_host_blocking(host, port)
+        finally:
+            _REGISTRATION_LOOKUPS.release()
+
+    try:
+        future = loop.run_in_executor(_RESOLVER, lookup)
+    except BaseException:
+        _REGISTRATION_LOOKUPS.release()
+        raise
     try:
         return await asyncio.wait_for(future, timeout)
     except (TimeoutError, asyncio.TimeoutError):

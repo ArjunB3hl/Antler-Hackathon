@@ -33,10 +33,13 @@ UUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{
 EVENT_KEYS = {
     "id", "org_id", "title", "description", "timezone", "starts_at_local", "ends_at_local",
     "starts_at", "ends_at", "status", "cover_url", "created_at",
+    "team_id",  # Addendum A
+    "tax_rate_bps",  # Addendum B
 }
 TICKET_TYPE_KEYS = {
     "id", "event_id", "name", "price_cents", "quantity", "max_per_order",
     "sales_start", "sales_end", "remaining", "created_at",
+    "fee_cents", "seated",  # Addendum B
 }
 ORG_KEYS = {"id", "name", "slug", "created_at", "role"}
 

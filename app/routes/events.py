@@ -48,18 +48,18 @@ EDITORS = ANY_ROLE
 
 EVENT_COLUMNS = (
     "id, org_id, title, description, timezone, starts_at_local, ends_at_local, "
-    "starts_at, ends_at, status, created_at, has_cover, team_id"
+    "starts_at, ends_at, status, created_at, has_cover, team_id, tax_rate_bps"
 )
 _EVENT_KEYS = tuple(c.strip() for c in EVENT_COLUMNS.split(","))
 
 # `remaining` is computed in SQL; `sold`, `held` and `seq` never leave the database.
 TICKET_TYPE_COLUMNS = (
     "id, event_id, name, price_cents, quantity, max_per_order, sales_start, sales_end, "
-    "quantity - sold - held AS remaining, created_at"
+    "quantity - sold - held AS remaining, created_at, fee_cents, seated"
 )
 _TICKET_TYPE_KEYS = (
     "id", "event_id", "name", "price_cents", "quantity", "max_per_order",
-    "sales_start", "sales_end", "remaining", "created_at",
+    "sales_start", "sales_end", "remaining", "created_at", "fee_cents", "seated",
 )
 
 
@@ -83,6 +83,7 @@ def event_json(row: tuple) -> dict[str, Any]:
         "status": e["status"],
         "cover_url": f"/api/events/{e['id']}/cover" if e["has_cover"] else None,
         "team_id": e["team_id"],
+        "tax_rate_bps": e["tax_rate_bps"],
         "created_at": format_timestamp(e["created_at"]),
     }
 
@@ -100,6 +101,8 @@ def ticket_type_json(row: tuple) -> dict[str, Any]:
         "sales_start": _optional_timestamp(t["sales_start"]),
         "sales_end": _optional_timestamp(t["sales_end"]),
         "remaining": t["remaining"],
+        "fee_cents": t["fee_cents"],
+        "seated": t["seated"],
         "created_at": format_timestamp(t["created_at"]),
     }
 

@@ -159,7 +159,8 @@ def test_seated_create_quantity_and_remaining(local_api, org):
     {"name": "X", "price_cents": 1, "seats": ["ABCDEFGHIJK"]},  # 11 characters
     {"name": "X", "price_cents": 1, "seats": ["A 1"]},
     {"name": "X", "price_cents": 1, "seats": ["A_1"]},
-    {"name": "X", "price_cents": 1, "seats": ["Ä1"]},  # letters are ASCII only
+    # ["Ä1"] was here: Unicode letters are accepted since Arjun's decision of 2026-12-05
+    # (DECISIONS.md; tests/test_addendum_b_unicode_and_offsets.py).
     {"name": "X", "price_cents": 1, "seats": ["A1\n"]},
     {"name": "X", "price_cents": 1, "seats": [1]},
     {"name": "X", "price_cents": 1, "seats": "A1"},

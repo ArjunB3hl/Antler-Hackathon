@@ -90,6 +90,7 @@ TaxRateBps = Annotated[int, AfterValidator(_range(0, 2_500))]
 # management routes and by checkout, so the two can never disagree. Case mapping is done
 # here in Python, never in SQL (the database collation may not map non-ASCII letters).
 _ASCII_TOKEN = re.compile(r"[A-Za-z0-9-]*")
+PROMO_CODE_MAX = 32
 _DIGITS_AND_HYPHEN = frozenset("0123456789-")
 
 
@@ -111,7 +112,7 @@ def canonical_promo_code(value: object) -> str | None:
     """The stored / looked-up form of a promo code: str.upper() of the validated NFC text
     (café-10 -> CAFÉ-10), or None when the text is not a valid code. Validation is on the NFC
     text before case mapping; the mapped result is never re-validated."""
-    text = _token(value, 4, 32)
+    text = _token(value, 4, PROMO_CODE_MAX)
     return text.upper() if text is not None else None
 
 
@@ -136,9 +137,16 @@ def _check_seat_label(value: str) -> str:
 
 
 def _check_promo_code(value: str) -> str:
-    """Management routes: the NFC text (the handler stores canonical_promo_code of it)."""
-    if canonical_promo_code(value) is None:
+    """Management routes (creation; no route edits a code): the NFC text, which the handler
+    stores as canonical_promo_code of it. Besides the input limits, the stored / returned
+    upper-case form must also be at most 32 characters (Arjun, 2026-12-05: str.upper() can
+    lengthen, e.g. ß -> SS), so every returned code can be typed back verbatim. Checkout is
+    unchanged: a typed code whose upper case is longer simply matches no stored code."""
+    code = canonical_promo_code(value)
+    if code is None:
         raise ValueError("must be 4 to 32 letters, digits or hyphens")
+    if len(code) > PROMO_CODE_MAX:
+        raise ValueError("must be at most 32 characters once upper-cased")
     return value if value.isascii() else unicodedata.normalize("NFC", value)
 
 

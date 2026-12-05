@@ -23,6 +23,7 @@ from starlette.responses import JSONResponse
 from app.auth import authenticate
 from app.errors import ApiError
 from app.http import StrictBody, format_timestamp, read_json_object
+from app.org_reads import member_snapshot
 from app.orgs import ANY_ROLE, not_found, require_member
 from app.pagination import finish_page, read_page
 from app.timeutil import TimeInputError, event_instants, parse_instant
@@ -397,8 +398,7 @@ def _parse_bound(name: str, value: str | None) -> datetime | None:
 async def list_org_events(request: Request) -> JSONResponse:
     user = await authenticate(request)
     org_id = request.path_params["org_id"]
-    async with request.app.state.pool.connection() as conn:
-        await require_member(conn, org_id, user, ANY_ROLE)
+    async with member_snapshot(request, org_id, user) as (conn, _role):
         scope = f"org-events:{org_id}"
         page = read_page(request, scope)
         cur = await conn.execute(_ORG_EVENTS_PAGE, (org_id, page.after, page.limit + 1))
@@ -412,18 +412,15 @@ async def get_org_event(request: Request) -> JSONResponse:
     user = await authenticate(request)
     org_id = request.path_params["org_id"]
     event_id = request.path_params["event_id"]
-    async with request.app.state.pool.connection() as conn:
-        async with conn.transaction():  # one snapshot for membership, event and ticket types
-            await conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
-            await require_member(conn, org_id, user, ANY_ROLE)
-            if not is_well_formed_id(event_id):
-                raise not_found()
-            cur = await conn.execute(_ORG_EVENT, (event_id, org_id))
-            event = await cur.fetchone()
-            if event is None:
-                raise not_found()
-            cur = await conn.execute(_TICKET_TYPES_OF_EVENT, (event_id,))
-            ticket_types = await cur.fetchall()
+    async with member_snapshot(request, org_id, user) as (conn, _role):
+        if not is_well_formed_id(event_id):
+            raise not_found()
+        cur = await conn.execute(_ORG_EVENT, (event_id, org_id))
+        event = await cur.fetchone()
+        if event is None:
+            raise not_found()
+        cur = await conn.execute(_TICKET_TYPES_OF_EVENT, (event_id,))
+        ticket_types = await cur.fetchall()
     return JSONResponse(
         {"event": event_json(event), "ticket_types": [ticket_type_json(t) for t in ticket_types]}
     )

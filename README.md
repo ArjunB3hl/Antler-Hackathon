@@ -2,6 +2,8 @@
 
 Gatehouse is the backend API for a multi-tenant event ticketing platform. Organizations publish events, attendees reserve and buy tickets, and staff check them in. The organizer’s [build spec](event/spec.md) is the source of truth. This checkout holds the official brief, the agent configuration, and the service: a Compose stack (Postgres plus the API) that implements the base spec, Addendum A (teams) and Addendum B (promo codes, transfers, seats, fees). See [Integration status](#integration-status) for what is built and what remains open.
 
+The [edited build chat](docs/build-chat.md) follows the team’s decisions through both addenda, including an independent retest, an order-list benchmark, and the refund webhook the host can observe.
+
 **Start here in T3 Code (build kickoff, historical).** Open this repository, choose Claude Fable 5.2 at high effort, and paste the [Fable kickoff prompt](HARNESS.md#fable-kickoff-prompt). The first handoff is a running API with a persistent user that survives a Compose restart.
 
 ## Integration status

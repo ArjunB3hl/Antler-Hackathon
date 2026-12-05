@@ -58,7 +58,8 @@ def test_ledger_lists_payments_oldest_first_with_a_whole_org_summary(local_api, 
         assert entry["amount_cents"] == o["total_cents"] and entry["created_at"].endswith("Z")
     gross = sum(o["total_cents"] for o in paid)
     assert gross == 2000 + 2500 + 6000
-    assert body["summary"] == {"gross_cents": gross, "refunded_cents": 0, "net_cents": gross}
+    assert body["summary"] == {"gross_cents": gross, "refunded_cents": 0, "net_cents": gross,
+        "fees_cents": 0, "tax_cents": 0}
 
 
 def test_ledger_pages_and_the_summary_covers_every_page(local_api, shop):
@@ -72,7 +73,8 @@ def test_ledger_pages_and_the_summary_covers_every_page(local_api, shop):
         assert reply.status == 200
         body = reply.json()
         assert len(body["items"]) <= 2
-        assert body["summary"] == {"gross_cents": 3500, "refunded_cents": 0, "net_cents": 3500}
+        assert body["summary"] == {"gross_cents": 3500, "refunded_cents": 0, "net_cents": 3500,
+        "fees_cents": 0, "tax_cents": 0}
         seen += [e["order_id"] for e in body["items"]]
         pages += 1
         cursor = body["next_cursor"]
@@ -90,7 +92,8 @@ def test_ledger_is_per_org(local_api, shop):
     other_org = reply.json()["org"]["id"]
     body = ledger(local_api, stranger, other_org).json()
     assert body["items"] == [] and body["next_cursor"] is None
-    assert body["summary"] == {"gross_cents": 0, "refunded_cents": 0, "net_cents": 0}
+    assert body["summary"] == {"gross_cents": 0, "refunded_cents": 0, "net_cents": 0,
+        "fees_cents": 0, "tax_cents": 0}
     # A cursor of one org's ledger is refused by another's.
     paid_order(local_api, shop, register(local_api), line(tt))
     cursor = ledger(local_api, shop.owner, shop.org_id, "?limit=1").json()["next_cursor"]
@@ -129,7 +132,8 @@ def test_concurrent_buying_keeps_the_summary_equal_to_paid_totals(local_api, sho
     assert [r.status for r in replies] == [200] * 10
     body = ledger(local_api, shop.owner, shop.org_id).json()
     gross = sum(o["total_cents"] for o in created)
-    assert body["summary"] == {"gross_cents": gross, "refunded_cents": 0, "net_cents": gross}
+    assert body["summary"] == {"gross_cents": gross, "refunded_cents": 0, "net_cents": gross,
+        "fees_cents": 0, "tax_cents": 0}
     assert len(body["items"]) == 10
 
 

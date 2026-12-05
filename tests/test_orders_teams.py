@@ -342,7 +342,7 @@ def test_lead_ledger_pages_carry_one_summary_over_led_events_only(world):
     assert refunded == 500
     for page in pages:
         assert page["summary"] == {"gross_cents": gross, "refunded_cents": refunded,
-                                   "net_cents": gross - refunded}
+                                   "net_cents": gross - refunded, "fees_cents": 0, "tax_cents": 0}
 
     owner_pages = ledger_pages(world.api, world.owner, world.org_id, limit=1)
     owner_entries = [e for p in owner_pages for e in p["items"]]
@@ -350,7 +350,7 @@ def test_lead_ledger_pages_carry_one_summary_over_led_events_only(world):
     total, total_refunded = sum(world.amounts.values()), sum(world.refunded.values())
     for page in owner_pages:
         assert page["summary"] == {"gross_cents": total, "refunded_cents": total_refunded,
-                                   "net_cents": total - total_refunded}
+                                   "net_cents": total - total_refunded, "fees_cents": 0, "tax_cents": 0}
 
 
 def test_ledger_for_a_team_member_who_leads_nothing_is_403_before_a_bad_cursor(world):

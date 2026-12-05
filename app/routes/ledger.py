@@ -35,9 +35,15 @@ SELECT {LEDGER_COLUMNS_L} {_SCOPED} AND l.seq > %s
 ORDER BY l.seq
 LIMIT %s
 """
+# Addendum B: fees and tax charged and not refunded = the payments' fee/tax parts minus the
+# refunds' fee/tax parts, from the same scoped entries in the same statement.
 _SUMMARY = f"""
 SELECT coalesce(sum(l.amount_cents) FILTER (WHERE l.type = 'payment'), 0),
-       coalesce(sum(l.amount_cents) FILTER (WHERE l.type = 'refund'), 0)
+       coalesce(sum(l.amount_cents) FILTER (WHERE l.type = 'refund'), 0),
+       coalesce(sum(l.fee_cents) FILTER (WHERE l.type = 'payment'), 0)
+         - coalesce(sum(l.fee_cents) FILTER (WHERE l.type = 'refund'), 0),
+       coalesce(sum(l.tax_cents) FILTER (WHERE l.type = 'payment'), 0)
+         - coalesce(sum(l.tax_cents) FILTER (WHERE l.type = 'refund'), 0)
 {_SCOPED}
 """
 
@@ -72,11 +78,13 @@ async def org_ledger(request: Request) -> JSONResponse:
             cur = await conn.execute(_PAGE, (org_id, *led, page.after, page.limit + 1))
             rows = await cur.fetchall()
             cur = await conn.execute(_SUMMARY, (org_id, *led))
-            gross, refunded = await cur.fetchone()
+            gross, refunded, fees, tax = await cur.fetchone()
     body = finish_page(request, scope, page, rows, lambda row: row[-1], ledger_entry_json)
     body["summary"] = {
         "gross_cents": int(gross),
         "refunded_cents": int(refunded),
         "net_cents": int(gross) - int(refunded),
+        "fees_cents": int(fees),
+        "tax_cents": int(tax),
     }
     return JSONResponse(body)
